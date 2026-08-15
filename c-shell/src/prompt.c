@@ -1,8 +1,8 @@
-#include "stdio.h"
-#include "stdlib.h"
-#include "unistd.h"
-#include "string.h"
-#include "limits.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <string.h>
+#include <limits.h>
 #include "shell.h"
 
 #ifndef HOST_NAME_MAX
@@ -23,5 +23,5 @@ void print_prompt(void) {
     } else {
         printf("<%s@%s:%s> ", username, hostname, cwd);
     }
-    fflush(stdout);
+    //fflush(stdout);
 }

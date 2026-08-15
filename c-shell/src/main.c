@@ -1,6 +1,7 @@
-#include "stdio.h"
-#include "stdlib.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include "shell.h"
+#include "lexer.h"
 
 void shell_loop(void) {
     char *line = NULL;
@@ -19,6 +20,20 @@ void shell_loop(void) {
         if (line[read - 1] == '\n') {
             line[read - 1] = '\0';
         }
+
+        TokenList tlist = tokenize(line);
+        
+        if (!tlist.error) {
+            for (int i = 0; i < tlist.count; i++) {
+                printf("Token %d: Type %d", i, tlist.tokens[i].type);
+                if (tlist.tokens[i].value) {
+                    printf(", Value: '%s'", tlist.tokens[i].value);
+                }
+                printf("\n");
+            }
+        }
+        
+        free_token_list(&tlist);
     }
     free(line);
 }
