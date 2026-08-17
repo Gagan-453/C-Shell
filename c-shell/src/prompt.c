@@ -19,9 +19,9 @@ void print_prompt(void) {
     getcwd(cwd, sizeof(cwd));
 
     if (homedir != NULL && strncmp(cwd, homedir, strlen(homedir)) == 0) {
-        printf("<%s@%s:~%s> ", username, hostname, cwd + strlen(homedir));
+        printf("%s@%s:~%s ", username, hostname, cwd + strlen(homedir));
     } else {
-        printf("<%s@%s:%s> ", username, hostname, cwd);
+        printf("%s@%s:%s ", username, hostname, cwd);
     }
     //fflush(stdout);
 }

@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include "shell.h"
 #include "lexer.h"
+#include "parser.h"
 
 void shell_loop(void) {
     char *line = NULL;
@@ -24,12 +25,10 @@ void shell_loop(void) {
         TokenList tlist = tokenize(line);
         
         if (!tlist.error) {
-            for (int i = 0; i < tlist.count; i++) {
-                printf("Token %d: Type %d", i, tlist.tokens[i].type);
-                if (tlist.tokens[i].value) {
-                    printf(", Value: '%s'", tlist.tokens[i].value);
-                }
-                printf("\n");
+            if (!parse(&tlist)) {
+                fprintf(stderr, "cshell: invalid syntax\n");
+            } else {
+                printf("Syntax OK\n");
             }
         }
         
