@@ -1,0 +1,62 @@
+#include "stdio.h"
+#include "stdlib.h"
+#include "string.h"
+#include "unistd.h"
+#include "limits.h"
+#include "hop.h"
+#include "frecency.h"
+
+static char prev_dir[PATH_MAX] = "";
+
+void execute_hop(TokenList *tlist) {
+    char cwd[PATH_MAX];
+    char target[PATH_MAX];
+    char *home = getenv("HOME");
+
+    if (tlist->count == 1) {
+        getcwd(cwd, sizeof(cwd));
+        if (chdir(home) == 0) {
+            strcpy(prev_dir, cwd);
+            getcwd(cwd, sizeof(cwd));
+            update_frecency(cwd);
+        } else {
+            fprintf(stderr, "hop: no such directory\n");
+        }
+        return;
+    }
+
+    for (int i = 1; i < tlist->count; i++) {
+        if (tlist->tokens[i].type != TOKEN_WORD) continue;
+
+        char *arg = tlist->tokens[i].value;
+        getcwd(cwd, sizeof(cwd));
+
+        if (strcmp(arg, "~") == 0) {
+            strcpy(target, home);
+        } else if (strcmp(arg, "-") == 0) {
+            if (strlen(prev_dir) == 0) {
+                fprintf(stderr, "hop: no such directory\n");
+                continue;
+            }
+            strcpy(target, prev_dir);
+        } else {
+            strcpy(target, arg);
+        }
+
+        if (chdir(target) == 0) {
+            strcpy(prev_dir, cwd);
+            getcwd(cwd, sizeof(cwd));
+            update_frecency(cwd);
+        } else {
+            char *frecency_target = find_frecency_match(arg);
+            if (frecency_target != NULL && chdir(frecency_target) == 0) {
+                strcpy(prev_dir, cwd);
+                getcwd(cwd, sizeof(cwd));
+                update_frecency(cwd);
+                printf("%s\n", cwd);
+            } else {
+                fprintf(stderr, "hop: no such directory\n");
+            }
+        }
+    }
+}

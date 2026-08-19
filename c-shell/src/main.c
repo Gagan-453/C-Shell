@@ -1,8 +1,9 @@
-#include <stdio.h>
-#include <stdlib.h>
+#include "stdio.h"
+#include "stdlib.h"
 #include "shell.h"
 #include "lexer.h"
 #include "parser.h"
+#include "execute.h"
 
 void shell_loop(void) {
     char *line = NULL;
@@ -28,7 +29,7 @@ void shell_loop(void) {
             if (!parse(&tlist)) {
                 fprintf(stderr, "cshell: invalid syntax\n");
             } else {
-                printf("Syntax OK\n");
+                execute_command(&tlist);
             }
         }
         
