@@ -1,10 +1,11 @@
-#include "stdio.h"
-#include "string.h"
+#include <stdio.h>
+#include <string.h>
 #include "execute.h"
 #include "hop.h"
 #include "reveal.h"
 #include "peek.h"
 #include "locate.h"
+#include "external.h"
 
 void execute_command(TokenList *tlist) {
     if (tlist->count == 0 || tlist->tokens[0].type != TOKEN_WORD) {
@@ -22,6 +23,6 @@ void execute_command(TokenList *tlist) {
     } else if (strcmp(cmd, "locate") == 0) {
         execute_locate(tlist);
     } else {
-        fprintf(stderr, "cshell: command not found: %s\n", cmd);
+        execute_external(tlist);
     }
 }
