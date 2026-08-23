@@ -79,6 +79,7 @@ void execute_external(TokenList *tlist) {
     }
 
     char **argv = malloc((arg_count + 1) * sizeof(char *));
+    argv[0] = strdup(cmd_name[0] == '%' ? cmd_name + 1 : cmd_name);
     int arg_idx = 1;
     for (int i = 1; i < tlist->count; i++) {
         if (tlist->tokens[i].type == TOKEN_WORD) {
@@ -87,7 +88,10 @@ void execute_external(TokenList *tlist) {
     }
     argv[arg_count] = NULL;
 
+    fflush(stdout);
+
     pid_t pid = fork();
+
     if (pid < 0) {
         perror("fork failed");
     } else if (pid == 0) {
@@ -104,5 +108,4 @@ void execute_external(TokenList *tlist) {
         free(argv[i]);
     }
     free(argv);
-
 }
