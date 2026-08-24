@@ -10,6 +10,24 @@
 #include "locate.h"
 #include "external.h"
 
+static void route_command(TokenList *tlist) {
+    if (tlist->count == 0) return;
+    
+    char *cmd = tlist->tokens[0].value;
+
+    if (strcmp(cmd, "hop") == 0) {
+        execute_hop(tlist);
+    } else if (strcmp(cmd, "reveal") == 0) {
+        execute_reveal(tlist);
+    } else if (strcmp(cmd, "peek") == 0) {
+        execute_peek(tlist);
+    } else if (strcmp(cmd, "locate") == 0) {
+        execute_locate(tlist);
+    } else {
+        execute_external(tlist);
+    }
+}
+
 void execute_command(TokenList *tlist) {
     if (tlist->count == 0 ) {
         return;
@@ -118,18 +136,66 @@ void execute_command(TokenList *tlist) {
         dup2(out_tmp_fd, STDOUT_FILENO);
     }
 
-    char *cmd = filtered_list.tokens[0].value;
+    TokenList cmds[1024];
+    int num_cmds = 1;
+    
+    cmds[0].tokens = malloc(filtered_list.count * sizeof(Token));
+    cmds[0].count = 0;
+    cmds[0].error = 0;
 
-    if (strcmp(cmd, "hop") == 0) {
-        execute_hop(&filtered_list);
-    } else if (strcmp(cmd, "reveal") == 0) {
-        execute_reveal(&filtered_list);
-    } else if (strcmp(cmd, "peek") == 0) {
-        execute_peek(&filtered_list);
-    } else if (strcmp(cmd, "locate") == 0) {
-        execute_locate(&filtered_list);
+    for (int i = 0; i < filtered_list.count; i++) {
+        if (filtered_list.tokens[i].type == TOKEN_PIPE) {
+            num_cmds++;
+            cmds[num_cmds - 1].tokens = malloc(filtered_list.count * sizeof(Token));
+            cmds[num_cmds - 1].count = 0;
+            cmds[num_cmds - 1].error = 0;
+        } else {
+            cmds[num_cmds - 1].tokens[cmds[num_cmds - 1].count++] = filtered_list.tokens[i];
+        }
+    }
+
+    if (num_cmds == 1) {
+        route_command(&cmds[0]);
     } else {
-        execute_external(&filtered_list);
+        int pipes[1024][2];
+        
+        for (int i = 0; i < num_cmds - 1; i++) {
+            pipe(pipes[i]);
+        }
+
+        for (int i = 0; i < num_cmds; i++) {
+            pid_t pid = fork();
+            
+            if (pid == 0) {
+                if (i > 0) {
+                    dup2(pipes[i - 1][0], STDIN_FILENO);
+                }
+                if (i < num_cmds - 1) {
+                    dup2(pipes[i][1], STDOUT_FILENO);
+                }
+                
+                for (int j = 0; j < num_cmds - 1; j++) {
+                    close(pipes[j][0]);
+                    close(pipes[j][1]);
+                }
+                
+                route_command(&cmds[i]);
+                exit(EXIT_SUCCESS);
+            }
+        }
+
+        for (int i = 0; i < num_cmds - 1; i++) {
+            close(pipes[i][0]);
+            close(pipes[i][1]);
+        }
+
+        for (int i = 0; i < num_cmds; i++) {
+            wait(NULL);
+        }
+    }
+
+    for (int i = 0; i < num_cmds; i++) {
+        free(cmds[i].tokens);
     }
 
     if (out_count > 0) {
@@ -151,7 +217,6 @@ void execute_command(TokenList *tlist) {
         }
     }
 
-    //give control back to keyabord
     if (saved_stdin != -1) {
         dup2(saved_stdin, STDIN_FILENO);
         close(saved_stdin);
