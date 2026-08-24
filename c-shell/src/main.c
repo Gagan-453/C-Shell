@@ -1,9 +1,14 @@
-#include "stdio.h"
-#include "stdlib.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <string.h>
+#include <limits.h>
 #include "shell.h"
 #include "lexer.h"
 #include "parser.h"
 #include "execute.h"
+
+char shell_home[PATH_MAX];
 
 void shell_loop(void) {
     char *line = NULL;
@@ -39,6 +44,11 @@ void shell_loop(void) {
 }
 
 int main(void) {
+    if (getcwd(shell_home, sizeof(shell_home)) == NULL) {
+        perror("getcwd failed");
+        return 1;
+    }
+
     shell_loop();
     return 0;
 }

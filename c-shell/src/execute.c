@@ -17,6 +17,9 @@ void execute_command(TokenList *tlist) {
     char *input_files[1024];
     int input_count = 0;
 
+    int out_fds[1024];
+    int out_count = 0;
+
     TokenList filtered_list;
     filtered_list.tokens = malloc(sizeof(Token)*tlist->count);
     filtered_list.count = 0;
@@ -29,12 +32,33 @@ void execute_command(TokenList *tlist) {
                 i++;
             }
         }
+        else if (tlist->tokens[i].type == TOKEN_GT || tlist->tokens[i].type == TOKEN_GTGT) {
+            if (i+1 < tlist->count && tlist->tokens[i+1].type == TOKEN_WORD) {
+                int flags = O_WRONLY | O_CREAT;
+                if (tlist->tokens[i].type == TOKEN_GT) {
+                    flags|=O_TRUNC;
+                }
+                else {
+                    flags |= O_APPEND;
+                }
+                int fd = open(tlist->tokens[i+1].value, flags, 0644);
+                if (fd<0) {
+                    fprintf(stderr, "cshell: unable to create file for writing\n");
+                    for (int j = 0; j < out_count; j++) close(out_fds[j]);
+                    free(filtered_list.tokens);
+                    return;
+                }
+                out_fds[out_count++] = fd;
+                i++;
+            }
+        }
         else {
             filtered_list.tokens[filtered_list.count++] = tlist->tokens[i];
         }
     }
 
     if (filtered_list.count == 0 || filtered_list.tokens[0].type != TOKEN_WORD) {
+        for (int j=0; j<out_count; j++) close(out_fds[j]);
         free(filtered_list.tokens);
         return;
     }
@@ -77,6 +101,22 @@ void execute_command(TokenList *tlist) {
         close(tmp_fd);
     }
 
+    int saved_stdout = -1;
+    int out_tmp_fd = -1;
+    if (out_count > 0) {
+        char temp_filename[] = "/tmp/cshell_out_XXXXXX";
+        out_tmp_fd = mkstemp(temp_filename);
+        if (out_tmp_fd < 0) {
+            fprintf(stderr, "cshell: unable to create file for writing\n");
+            if (saved_stdin != -1) { dup2(saved_stdin, STDIN_FILENO); close(saved_stdin); }
+            for (int j = 0; j < out_count; j++) close(out_fds[j]);
+            free(filtered_list.tokens);
+            return;
+        }
+        unlink(temp_filename);
+        saved_stdout = dup(STDOUT_FILENO);
+        dup2(out_tmp_fd, STDOUT_FILENO);
+    }
 
     char *cmd = filtered_list.tokens[0].value;
 
@@ -90,6 +130,25 @@ void execute_command(TokenList *tlist) {
         execute_locate(&filtered_list);
     } else {
         execute_external(&filtered_list);
+    }
+
+    if (out_count > 0) {
+        fflush(stdout);
+        dup2(saved_stdout, STDOUT_FILENO);
+        close(saved_stdout);
+        
+        lseek(out_tmp_fd, 0, SEEK_SET);
+        char buf[4096];
+        ssize_t bytes;
+        while ((bytes = read(out_tmp_fd, buf, sizeof(buf))) > 0) {
+            for (int i = 0; i < out_count; i++) {
+                write(out_fds[i], buf, bytes);
+            }
+        }
+        close(out_tmp_fd);
+        for (int i = 0; i < out_count; i++) {
+            close(out_fds[i]);
+        }
     }
 
     //give control back to keyabord

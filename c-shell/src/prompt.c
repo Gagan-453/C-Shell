@@ -9,19 +9,27 @@
 #define HOST_NAME_MAX 255
 #endif
 
-void print_prompt(void) {
-    char hostname[HOST_NAME_MAX];
-    char cwd[PATH_MAX];
-    char *username = getenv("USER");
-    char *homedir = getenv("HOME");
+extern char shell_home[PATH_MAX];
 
+void print_prompt() {
+    char cwd[PATH_MAX];
+    char hostname[1024];
+    char *username = getenv("USER");
+    
     gethostname(hostname, sizeof(hostname));
     getcwd(cwd, sizeof(cwd));
 
-    if (homedir != NULL && strncmp(cwd, homedir, strlen(homedir)) == 0) {
-        printf("<%s@%s:~%s> ", username, hostname, cwd + strlen(homedir));
+    printf("<%s@%s:", username, hostname);
+
+    // Check if the current directory starts with the shell_home path
+    if (strncmp(cwd, shell_home, strlen(shell_home)) == 0) {
+        // Print the '~', then print everything in cwd AFTER the shell_home part
+        printf("~%s", cwd + strlen(shell_home));
     } else {
-        printf("<%s@%s:%s> ", username, hostname, cwd);
+        // If we are completely outside the shell's home, print the absolute path
+        printf("%s", cwd);
     }
-    //fflush(stdout);
+    
+    printf("> ");
+    fflush(stdout);
 }

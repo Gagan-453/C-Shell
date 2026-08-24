@@ -7,11 +7,12 @@
 #include "frecency.h"
 
 static char prev_dir[PATH_MAX] = "";
+extern char shell_home[PATH_MAX];
 
 void execute_hop(TokenList *tlist) {
     char cwd[PATH_MAX];
     char target[PATH_MAX];
-    char *home = getenv("HOME");
+    char *home = shell_home;
 
     if (tlist->count == 1) {
         getcwd(cwd, sizeof(cwd));
