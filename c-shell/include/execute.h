@@ -3,6 +3,6 @@
 
 #include "lexer.h"
 
-static void route_command(TokenList *tlist);
 void execute_command(TokenList *tlist);
+
 #endif

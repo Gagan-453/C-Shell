@@ -29,6 +29,9 @@ static void reveal_dir(const char *base_path, const char *prefix, int show_hidde
         if (!show_hidden && entry->d_name[0] == '.') {
             continue;
         }
+        if (show_hidden && (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)) {
+            continue;
+        }
         if (count >= capacity) {
             capacity *= 2;
             entries = realloc(entries, capacity * sizeof(char *));
