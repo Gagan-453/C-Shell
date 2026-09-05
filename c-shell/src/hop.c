@@ -37,17 +37,20 @@ void execute_hop(TokenList *tlist) {
         } else if (strcmp(arg, "-") == 0) {
             if (strlen(prev_dir) == 0) {
                 fprintf(stderr, "hop: no such directory\n");
-                continue;
+                return;               
             }
             strcpy(target, prev_dir);
-        } else {
+        } else if (arg[0] == '~' && arg[1] == '/') {
+            snprintf(target, PATH_MAX, "%s%s", home, arg + 1);
+        }else {
             strcpy(target, arg);
         }
 
         if (chdir(target) == 0) {
             strcpy(prev_dir, cwd);
             getcwd(cwd, sizeof(cwd));
-            update_frecency(cwd);
+            
+            if (strcmp(arg, ".") != 0) update_frecency(cwd);
         } else {
             char *frecency_target = find_frecency_match(arg);
             if (frecency_target != NULL && chdir(frecency_target) == 0) {
@@ -57,6 +60,7 @@ void execute_hop(TokenList *tlist) {
                 printf("%s\n", cwd);
             } else {
                 fprintf(stderr, "hop: no such directory\n");
+                return; 
             }
         }
     }

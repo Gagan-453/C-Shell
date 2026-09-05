@@ -18,6 +18,14 @@ static int is_executable(const char *path) {
 
 void execute_locate(TokenList *tlist) {
     char cwd[PATH_MAX];
+
+    int nargs = 0;
+    for (int i = 1; i < tlist->count; i++)
+        if (tlist->tokens[i].type == TOKEN_WORD) nargs++;
+    if (nargs == 0) {
+        fprintf(stderr, "locate: invalid syntax\n");
+        return;
+    }
     
     for (int i = 1; i < tlist->count; i++) {
         if (tlist->tokens[i].type != TOKEN_WORD) continue;
@@ -27,11 +35,11 @@ void execute_locate(TokenList *tlist) {
         
         if (getcwd(cwd, sizeof(cwd)) != NULL) {
             char full_path[PATH_MAX];
-            snprintf(full_path, PATH_MAX, "%s/%s", cwd, cmd_name);
-            if (is_executable(full_path)) {
+            int n = snprintf(full_path, PATH_MAX, "%s/%s", cwd, cmd_name);
+            if (n > 0 && n < PATH_MAX && is_executable(full_path)) {
                 printf("%s\n", full_path);
                 found = 1;
-            }
+             }
         }
         
         char *path_env = getenv("PATH");
@@ -41,11 +49,11 @@ void execute_locate(TokenList *tlist) {
             
             while (dir != NULL) {
                 char full_path[PATH_MAX];
-                snprintf(full_path, PATH_MAX, "%s/%s", dir, cmd_name);
-                if (is_executable(full_path)) {
+                int n = snprintf(full_path, PATH_MAX, "%s/%s", dir, cmd_name);
+                if (n > 0 && n < PATH_MAX && is_executable(full_path)) {
                     printf("%s\n", full_path);
                     found = 1;
-                }
+                 }
                 dir = strtok(NULL, ":");
             }
             free(path_copy);

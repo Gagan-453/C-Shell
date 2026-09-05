@@ -13,9 +13,10 @@ static void peek_normal(FILE *f, int show_lines) {
     ssize_t read;
     
     while ((read = getline(&line, &len, f)) != -1) {
-        if (show_lines) {
+        int empty = (read == 0) || (read == 1 && line[0] == '\n');
+        if (show_lines && !empty) {
             printf("%d ", line_num++);
-        }
+         }
         printf("%s", line);
         if (line[read - 1] != '\n') {
             printf("\n");

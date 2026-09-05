@@ -30,7 +30,7 @@ void update_frecency(const char *path) {
 
     FILE *f = fopen(db_path, "r");
     if (f) {
-        while (fscanf(f, "%s %d %ld", entries[count].path, &entries[count].freq, &entries[count].last_visit) == 3) {
+        while (fscanf(f, "%4095s %d %ld", entries[count].path, &entries[count].freq, &entries[count].last_visit) == 3) {
             count++;
             if (count >= 1024) break;
         }
@@ -73,7 +73,7 @@ char* find_frecency_match(const char *name) {
     FILE *f = fopen(db_path, "r");
     if (!f) return NULL;
 
-    while (fscanf(f, "%s %d %ld", entries[count].path, &entries[count].freq, &entries[count].last_visit) == 3) {
+    while (fscanf(f, "%4095s %d %ld", entries[count].path, &entries[count].freq, &entries[count].last_visit) == 3) {
         count++;
         if (count >= 1024) break;
     }

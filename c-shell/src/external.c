@@ -35,10 +35,11 @@ static char* resolve_command_path(const char* cmd) {
         char cwd[PATH_MAX];
         if (getcwd(cwd, sizeof(cwd)) != NULL) {
             char full_path[PATH_MAX];
-            snprintf(full_path, PATH_MAX, "%s/%s", cwd, search_cmd);
-            if (is_executable(full_path)) {
-                return strdup(full_path);
-            }
+            
+           int n = snprintf(full_path, PATH_MAX, "%s/%s", cwd, search_cmd);
+           if (n > 0 && n < PATH_MAX && is_executable(full_path)) {
+              return strdup(full_path);
+           }
         }
     }
     char *path_env = getenv("PATH");
@@ -48,11 +49,11 @@ static char* resolve_command_path(const char* cmd) {
 
         while (dir != NULL) {
             char full_path[PATH_MAX];
-            snprintf(full_path, PATH_MAX, "%s/%s", dir, search_cmd);
-            if (is_executable(full_path)) {
+            int n = snprintf(full_path, PATH_MAX, "%s/%s", dir, search_cmd);
+            if (n > 0 && n < PATH_MAX && is_executable(full_path)) {
                 free(path_copy);
                 return strdup(full_path);
-            }
+             }
             dir = strtok(NULL, ":");
         }
         free(path_copy);

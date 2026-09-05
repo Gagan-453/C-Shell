@@ -21,3 +21,6 @@ Shell with additional commands than regular shell using C
     ./shell.out
     ```
 4.  To exit the shell gracefully, press `Ctrl+D` (EOF).
+
+## AI Usage screenshots pdf
+[Drive Link](https://drive.google.com/file/d/11j5E7UALGMT3f3TCI5rHX-zvFcYFkAwf/view?usp=share_link)

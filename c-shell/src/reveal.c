@@ -8,8 +8,16 @@
 #include "reveal.h"
 #include "hop.h"
 
+extern char shell_home[PATH_MAX];
+
 static int compare_strings(const void *a, const void *b) {
     return strcmp(*(const char **)a, *(const char **)b);
+}
+
+static void print_entry(const char *name, int is_dir, int mark_dir) {
+    int quote = (strpbrk(name, " \t") != NULL);
+    printf("%s%s%s%s\n", quote ? "\"" : "", name, quote ? "\"" : "",
+           (is_dir && mark_dir) ? "/" : "");
 }
 
 static void reveal_dir(const char *base_path, const char *prefix, int show_hidden, int recursive) {
@@ -50,17 +58,19 @@ static void reveal_dir(const char *base_path, const char *prefix, int show_hidde
         snprintf(full_path, PATH_MAX, "%s/%s", base_path, entries[i]);
         snprintf(print_name, PATH_MAX, "%s%s", prefix, entries[i]);
 
-        struct stat st;
+        struct stat st, lst;
         if (stat(full_path, &st) == 0) {
-            if (S_ISDIR(st.st_mode)) {
-                printf("%s/\n", print_name);
-                if (recursive && strcmp(entries[i], ".") != 0 && strcmp(entries[i], "..") != 0) {
-                    char new_prefix[PATH_MAX];
-                    snprintf(new_prefix, PATH_MAX, "%s/", print_name);
-                    reveal_dir(full_path, new_prefix, show_hidden, recursive);
-                }
-            } else {
-                printf("%s\n", print_name);
+            int is_dir = S_ISDIR(st.st_mode);
+            /* Q42: a symlink is never followed for recursion, even to a directory */
+            int is_symlink = (lstat(full_path, &lst) == 0 && S_ISLNK(lst.st_mode));
+
+            print_entry(print_name, is_dir, recursive);
+
+            if (is_dir && recursive && !is_symlink) {
+                char new_prefix[PATH_MAX];
+                int np = snprintf(new_prefix, PATH_MAX, "%s/", print_name);
+                (void)np;
+                reveal_dir(full_path, new_prefix, show_hidden, recursive);
             }
         }
         free(entries[i]);
@@ -73,7 +83,7 @@ void execute_reveal(TokenList *tlist) {
     int recursive = 0;
     char target[PATH_MAX] = ".";
     int target_set = 0;
-    char *home = getenv("HOME");
+    char *home = shell_home;
 
     for (int i = 1; i < tlist->count; i++) {
         if (tlist->tokens[i].type != TOKEN_WORD) continue;
@@ -88,14 +98,17 @@ void execute_reveal(TokenList *tlist) {
                     break;
                 }
             }
-            if (is_flag) {
-                for (size_t j = 1; j < strlen(arg); j++) {
-                    if (arg[j] == 'a') show_hidden = 1;
-                    if (arg[j] == 't') recursive = 1;
-                }
-                continue;
+
+            if (!is_flag) {
+                fprintf(stderr, "reveal: invalid syntax\n");
+                return;
             }
-        }
+            for (size_t j = 1; j < strlen(arg); j++) {
+                if (arg[j] == 'a') show_hidden = 1;
+                if (arg[j] == 't') recursive = 1;
+            }
+            continue;
+         }
 
         if (target_set) {
             fprintf(stderr, "reveal: invalid syntax\n");
@@ -104,6 +117,8 @@ void execute_reveal(TokenList *tlist) {
         
         if (strcmp(arg, "~") == 0) {
             if (home) strcpy(target, home);
+        } else if (arg[0] == '~' && arg[1] == '/') {
+            snprintf(target, PATH_MAX, "%s%s", home, arg + 1);
         } else if (strcmp(arg, "-") == 0) {
             const char *prev = get_prev_dir();
             if (strlen(prev) == 0) {

@@ -28,8 +28,10 @@ static void add_token(TokenList *list, TokenType type, const char *val) {
 TokenList tokenize(const char *input) {
     TokenList list = {NULL, 0, 0, 0};
     LexState state = STATE_NORMAL;
-    char buffer[4096];
+    char buffer[8192];
+    const int BUFMAX = 8191;
     int buf_idx = 0;
+    int had_quote = 0;  
     int i = 0;
     char c;
 
@@ -38,21 +40,25 @@ TokenList tokenize(const char *input) {
             case STATE_NORMAL:
                 if (c == '"') {
                     state = STATE_IN_DQUOTE;
+                    had_quote = 1;
                 } else if (c == '\'') {
                     state = STATE_IN_SQUOTE;
+                    had_quote = 1;
                 } else if (c == '\\') {
                     state = STATE_ESCAPE_NORMAL;
                 } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-                    if (buf_idx > 0) {
+                    if (buf_idx > 0 || had_quote) {
                         buffer[buf_idx] = '\0';
                         add_token(&list, TOKEN_WORD, buffer);
                         buf_idx = 0;
+                        had_quote = 0;
                     }
                 } else if (c == '>' || c == '<' || c == '|' || c == ';' || c == '&') {
-                    if (buf_idx > 0) {
+                    if (buf_idx > 0 || had_quote) {
                         buffer[buf_idx] = '\0';
                         add_token(&list, TOKEN_WORD, buffer);
                         buf_idx = 0;
+                        had_quote = 0;
                     }
                     if (c == '>' && input[i+1] == '>') {
                         add_token(&list, TOKEN_GTGT, NULL);
@@ -69,7 +75,7 @@ TokenList tokenize(const char *input) {
                         add_token(&list, TOKEN_AMP, NULL);
                     }
                 } else {
-                    buffer[buf_idx++] = c;
+                    if (buf_idx < BUFMAX) buffer[buf_idx++] = c;
                 }
                 break;
 
@@ -79,7 +85,7 @@ TokenList tokenize(const char *input) {
                 } else if (c == '\\') {
                     state = STATE_ESCAPE_DQUOTE;
                 } else {
-                    buffer[buf_idx++] = c;
+                    if (buf_idx < BUFMAX) buffer[buf_idx++] = c;
                 }
                 break;
 
@@ -87,20 +93,20 @@ TokenList tokenize(const char *input) {
                 if (c == '\'') {
                     state = STATE_NORMAL;
                 } else {
-                    buffer[buf_idx++] = c;
+                    if (buf_idx < BUFMAX) buffer[buf_idx++] = c;
                 }
                 break;
 
             case STATE_ESCAPE_NORMAL:
-                buffer[buf_idx++] = c;
+                if (buf_idx < BUFMAX) buffer[buf_idx++] = c;
                 state = STATE_NORMAL;
                 break;
 
             case STATE_ESCAPE_DQUOTE:
                 if (c != '"' && c != '\\') {
-                    buffer[buf_idx++] = '\\';
+                    if (buf_idx < BUFMAX) buffer[buf_idx++] = '\\';
                 }
-                buffer[buf_idx++] = c;
+                if (buf_idx < BUFMAX) buffer[buf_idx++] = c;
                 state = STATE_IN_DQUOTE;
                 break;
         }
@@ -113,7 +119,7 @@ TokenList tokenize(const char *input) {
         return list;
     }
 
-    if (buf_idx > 0) {
+    if (buf_idx > 0 || had_quote) {
         buffer[buf_idx] = '\0';
         add_token(&list, TOKEN_WORD, buffer);
     }
