@@ -61,7 +61,6 @@ static void reveal_dir(const char *base_path, const char *prefix, int show_hidde
         struct stat st, lst;
         if (stat(full_path, &st) == 0) {
             int is_dir = S_ISDIR(st.st_mode);
-            /* Q42: a symlink is never followed for recursion, even to a directory */
             int is_symlink = (lstat(full_path, &lst) == 0 && S_ISLNK(lst.st_mode));
 
             print_entry(print_name, is_dir, recursive);
@@ -89,7 +88,7 @@ void execute_reveal(TokenList *tlist) {
         if (tlist->tokens[i].type != TOKEN_WORD) continue;
         
         char *arg = tlist->tokens[i].value;
-        
+            
         if (arg[0] == '-' && strlen(arg) > 1) {
             int is_flag = 1;
             for (size_t j = 1; j < strlen(arg); j++) {

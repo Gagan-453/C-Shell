@@ -62,14 +62,14 @@ static char* resolve_command_path(const char* cmd) {
     return NULL;
 }
 
-void execute_external(TokenList *tlist) {
+int execute_external(TokenList *tlist) {
     char *cmd_name = tlist->tokens[0].value;
     char *resolved_path = resolve_command_path(cmd_name);
 
     // if there is no path for the given command
     if (resolved_path == NULL) {
         fprintf(stderr, "cshell: command not found (%s)\n", cmd_name);
-        return;
+        return 1; //failure
     }
 
     int arg_count = 0;
@@ -109,4 +109,5 @@ void execute_external(TokenList *tlist) {
         free(argv[i]);
     }
     free(argv);
+    return 0; //successful execution
 }

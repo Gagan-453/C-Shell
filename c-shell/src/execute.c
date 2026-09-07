@@ -26,16 +26,17 @@ typedef struct {
     int    nout;
 } Stage;
 
-static void route_command(TokenList *tlist) {
-    if (tlist->count == 0) return;
+// Changed to return int (0 = success, 1 = failure)
+static int route_command(TokenList *tlist) {
+    if (tlist->count == 0) return 0;
 
     char *cmd = tlist->tokens[0].value;
 
-    if (strcmp(cmd, "hop") == 0)         execute_hop(tlist);
-    else if (strcmp(cmd, "reveal") == 0) execute_reveal(tlist);
-    else if (strcmp(cmd, "peek") == 0)   execute_peek(tlist);
-    else if (strcmp(cmd, "locate") == 0) execute_locate(tlist);
-    else                                 execute_external(tlist);
+    if (strcmp(cmd, "hop") == 0)         { execute_hop(tlist); return 0; }
+    else if (strcmp(cmd, "reveal") == 0) { execute_reveal(tlist); return 0; }
+    else if (strcmp(cmd, "peek") == 0)   { execute_peek(tlist); return 0; }
+    else if (strcmp(cmd, "locate") == 0) { execute_locate(tlist); return 0; }
+    else                                 { return execute_external(tlist); } 
 }
 
 static int apply_inputs(Stage *s, int *saved_stdin) {
@@ -67,7 +68,6 @@ static int apply_inputs(Stage *s, int *saved_stdin) {
     close(tmp);
     return 0;
 }
-
 
 static int apply_outputs(Stage *s, int *saved_stdout, int *out_tmp) {
     if (s->nout == 0) return 0;
@@ -101,24 +101,28 @@ static void finish_outputs(Stage *s, int saved_stdout, int out_tmp) {
     close(out_tmp);
 }
 
-static void run_stage(Stage *s) {
+// Changed to return int
+static int run_stage(Stage *s) {
     int saved_stdin = -1, saved_stdout = -1, out_tmp = -1;
 
-    if (apply_inputs(s, &saved_stdin) != 0) return;
+    if (apply_inputs(s, &saved_stdin) != 0) return 1;
     if (apply_outputs(s, &saved_stdout, &out_tmp) != 0) {
         if (saved_stdin != -1) { dup2(saved_stdin, STDIN_FILENO); close(saved_stdin); }
-        return;
+        return 1;
     }
 
     TokenList tl = { s->words, s->nwords, s->nwords, 0 };
-    route_command(&tl);
+    int status = route_command(&tl); // Capture the status
 
     finish_outputs(s, saved_stdout, out_tmp);
     if (saved_stdin != -1) { dup2(saved_stdin, STDIN_FILENO); close(saved_stdin); }
+    
+    return status;
 }
 
-void execute_command(TokenList *tlist) {
-    if (tlist->count == 0) return;
+// Renamed from execute_command to execute_pipeline, returns int
+static int execute_pipeline(TokenList *tlist) {
+    if (tlist->count == 0) return 0;
 
     static Stage stages[MAX_STAGES];
     int nstages = 0;
@@ -163,7 +167,7 @@ void execute_command(TokenList *tlist) {
     for (int i = 0; i < nstages; i++) {
         if (stages[i].nwords == 0 || stages[i].words[0].type != TOKEN_WORD) {
             free(wordbuf);
-            return;
+            return 1;
         }
     }
 
@@ -174,7 +178,7 @@ void execute_command(TokenList *tlist) {
             if (fd < 0) {
                 fprintf(stderr, "cshell: no such file or directory\n");
                 free(wordbuf);
-                return;
+                return 1;
             }
             close(fd);
         }
@@ -191,14 +195,16 @@ void execute_command(TokenList *tlist) {
                     for (int b = 0; b < stages[a].nout && !(a == i && b >= j); b++)
                         close(stages[a].out_fds[b]);
                 free(wordbuf);
-                return;
+                return 1;
             }
             stages[i].out_fds[j] = fd;
         }
     }
 
+    int pipeline_status = 0;
+
     if (nstages == 1) {
-        run_stage(&stages[0]); 
+        pipeline_status = run_stage(&stages[0]); 
     } else {
         int pipes[MAX_STAGES][2];
         for (int i = 0; i < nstages - 1; i++) {
@@ -220,18 +226,52 @@ void execute_command(TokenList *tlist) {
                     if (a != i)
                         for (int b = 0; b < stages[a].nout; b++) close(stages[a].out_fds[b]);
 
-                run_stage(&stages[i]);
+                int ret = run_stage(&stages[i]);
                 for (int b = 0; b < stages[i].nout; b++) close(stages[i].out_fds[b]);
-                exit(EXIT_SUCCESS);
+                exit(ret); // Child exits with the stage's return code
             }
         }
 
         for (int i = 0; i < nstages - 1; i++) { close(pipes[i][0]); close(pipes[i][1]); }
-        for (int i = 0; i < nstages; i++) wait(NULL);
+        
+        for (int i = 0; i < nstages; i++) {
+            int status;
+            wait(&status);
+            // If any stage fails, the pipeline fails
+            if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+                pipeline_status = 1;
+            }
+        }
     }
 
     for (int i = 0; i < nstages; i++)
         for (int j = 0; j < stages[i].nout; j++) close(stages[i].out_fds[j]);
 
     free(wordbuf);
+    return pipeline_status;
+}
+
+void execute_command(TokenList *tlist) {
+    if (tlist->count == 0) return;
+
+    int start = 0;
+    for (int i = 0; i <= tlist->count; i++) {
+        if (i == tlist->count || tlist->tokens[i].type == TOKEN_SEMI) {
+            int count = i - start;
+            if (count > 0) {
+                TokenList segment;
+                segment.tokens = &tlist->tokens[start];
+                segment.count = count;
+                segment.error = tlist->error;
+                
+                int ret = execute_pipeline(&segment);
+                
+                // Break if execution faile
+                if (ret != 0) {
+                    break;
+                }
+            }
+            start = i + 1;
+        }
+    }
 }

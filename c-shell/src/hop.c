@@ -37,7 +37,7 @@ void execute_hop(TokenList *tlist) {
         } else if (strcmp(arg, "-") == 0) {
             if (strlen(prev_dir) == 0) {
                 fprintf(stderr, "hop: no such directory\n");
-                return;               
+                return;
             }
             strcpy(target, prev_dir);
         } else if (arg[0] == '~' && arg[1] == '/') {

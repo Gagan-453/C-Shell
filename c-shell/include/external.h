@@ -3,6 +3,6 @@
 
 #include "lexer.h"
 
-void execute_external(TokenList *tlist);
+int execute_external(TokenList *tlist);
 
 #endif
