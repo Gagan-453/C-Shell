@@ -10,6 +10,7 @@
 #include "peek.h"
 #include "locate.h"
 #include "external.h"
+#include "jobs.h"
 
 #define MAX_STAGES 256
 #define MAX_REDIR  256
@@ -121,8 +122,34 @@ static int run_stage(Stage *s) {
 }
 
 // Renamed from execute_command to execute_pipeline, returns int
-static int execute_pipeline(TokenList *tlist) {
+static int execute_pipeline(TokenList *tlist, int is_bg) {
     if (tlist->count == 0) return 0;
+
+    if (is_bg) {
+        char cmd_str[256] = "";
+        for (int i=0; i<tlist->count; i++) {
+            strncat(cmd_str, tlist->tokens[i].value, 255-strlen(cmd_str));
+            if (i<tlist->count - 1) strncat(cmd_str, " ", 255 - strlen(cmd_str));
+        }
+
+        pid_t bg_pid = fork();
+        if (bg_pid < 0) {
+            perror("fork"); return 1;
+        } else if (bg_pid == 0) {
+            setpgid(0, 0); // Isolate process group
+            // Disconnect STDIN from terminal so it doesn't fight for input
+            int devnull = open("/dev/null", O_RDONLY);
+            if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
+            
+            // Run the pipeline normally inside this isolated child
+            int ret = execute_pipeline(tlist, 0); 
+            exit(ret); 
+        } else {
+            // Parent registers the job and returns immediately (NO waitpid)
+            add_job(bg_pid, cmd_str);
+            return 0; 
+        }
+    }
 
     static Stage stages[MAX_STAGES];
     int nstages = 0;
@@ -256,22 +283,25 @@ void execute_command(TokenList *tlist) {
 
     int start = 0;
     for (int i = 0; i <= tlist->count; i++) {
-        if (i == tlist->count || tlist->tokens[i].type == TOKEN_SEMI) {
+        if (i == tlist->count || tlist->tokens[i].type == TOKEN_SEMI || tlist->tokens[i].type == TOKEN_AMP) {
             int count = i - start;
             if (count > 0) {
+                int is_bg = (i < tlist->count && tlist->tokens[i].type == TOKEN_AMP);
+
                 TokenList segment;
                 segment.tokens = &tlist->tokens[start];
                 segment.count = count;
                 segment.error = tlist->error;
                 
-                int ret = execute_pipeline(&segment);
+                int ret = execute_pipeline(&segment, is_bg);
                 
                 // Break if execution faile
-                if (ret != 0) {
+                if (!is_bg && ret != 0) {
                     break;
                 }
             }
             start = i + 1;
         }
     }
+    check_background_jobs();
 }

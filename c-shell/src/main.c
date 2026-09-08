@@ -3,12 +3,24 @@
 #include <unistd.h>
 #include <string.h>
 #include <limits.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include "shell.h"
 #include "lexer.h"
 #include "parser.h"
 #include "execute.h"
+#include "jobs.h"
 
 char shell_home[PATH_MAX];
+
+void sigchld_handler(int sig) {
+    int status;
+    pid_t pid;
+
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+        mark_job_done(pid, status);
+    }
+}
 
 void shell_loop(void) {
     char *line = NULL;
@@ -16,6 +28,7 @@ void shell_loop(void) {
     ssize_t read;
 
     while (1) {
+        check_background_jobs();
         print_prompt();
         read = getline(&line, &len, stdin);
         
@@ -49,6 +62,16 @@ int main(void) {
         return 1;
     }
 
+    struct sigaction sa;
+    sa.sa_handler = sigchld_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    if (sigaction(SIGCHLD, &sa, NULL) == -1) {
+        perror("sigaction");
+        return 1;
+    }
+
+    init_jobs();
     shell_loop();
     return 0;
 }

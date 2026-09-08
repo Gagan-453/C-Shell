@@ -11,11 +11,13 @@ extern char shell_home[PATH_MAX];
 
 void execute_hop(TokenList *tlist) {
     char cwd[PATH_MAX];
-    char target[PATH_MAX];
+    char target[PATH_MAX]; // stores the dir path to jump into
     char *home = shell_home;
 
     if (tlist->count == 1) {
         getcwd(cwd, sizeof(cwd));
+        // chdir to change directory
+        // only hop -> change to home dir
         if (chdir(home) == 0) {
             strcpy(prev_dir, cwd);
             getcwd(cwd, sizeof(cwd));
@@ -46,6 +48,7 @@ void execute_hop(TokenList *tlist) {
             strcpy(target, arg);
         }
 
+        // change to target dir
         if (chdir(target) == 0) {
             strcpy(prev_dir, cwd);
             getcwd(cwd, sizeof(cwd));

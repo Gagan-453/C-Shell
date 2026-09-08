@@ -7,7 +7,7 @@
 #include "locate.h"
 
 static int is_executable(const char *path) {
-    struct stat st;
+    struct stat st; // stat gives file information, including permissions
     if (stat(path, &st) == 0) {
         if (S_ISREG(st.st_mode) && (access(path, X_OK) == 0)) {
             return 1;
@@ -33,6 +33,8 @@ void execute_locate(TokenList *tlist) {
         char *cmd_name = tlist->tokens[i].value;
         int found = 0;
         
+        
+        // first check current directory
         if (getcwd(cwd, sizeof(cwd)) != NULL) {
             char full_path[PATH_MAX];
             int n = snprintf(full_path, PATH_MAX, "%s/%s", cwd, cmd_name);
@@ -42,6 +44,7 @@ void execute_locate(TokenList *tlist) {
              }
         }
         
+        // then check path variables
         char *path_env = getenv("PATH");
         if (path_env != NULL) {
             char *path_copy = strdup(path_env);

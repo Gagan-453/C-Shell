@@ -17,7 +17,7 @@ static void get_db_path(char *db_path) {
     if (home) {
         snprintf(db_path, PATH_MAX, "%s/.hop_db", home);
     } else {
-        strcpy(db_path, ".hop_db");
+        strcpy(db_path, ".hop_db"); // file to store entries in
     }
 }
 
@@ -29,6 +29,8 @@ void update_frecency(const char *path) {
     int count = 0;
 
     FILE *f = fopen(db_path, "r");
+
+    //read file into entries
     if (f) {
         while (fscanf(f, "%4095s %d %ld", entries[count].path, &entries[count].freq, &entries[count].last_visit) == 3) {
             count++;
@@ -37,6 +39,7 @@ void update_frecency(const char *path) {
         fclose(f);
     }
 
+    //if entry already exists, update freq
     int found = 0;
     for (int i = 0; i < count; i++) {
         if (strcmp(entries[i].path, path) == 0) {
@@ -82,6 +85,7 @@ char* find_frecency_match(const char *name) {
     FrecencyEntry *best_match = NULL;
 
     for (int i = 0; i < count; i++) {
+        //if name is substring of the entries, return the best_match (with high freq or if freq equal, most recently visited) among them
         if (strstr(entries[i].path, name) != NULL) {
             if (access(entries[i].path, F_OK) == 0) {
                 if (best_match == NULL) {
