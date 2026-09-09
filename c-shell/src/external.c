@@ -69,7 +69,7 @@ int execute_external(TokenList *tlist) {
     // if there is no path for the given command
     if (resolved_path == NULL) {
         fprintf(stderr, "cshell: command not found (%s)\n", cmd_name);
-        return 1; //failure
+        return 1;
     }
 
     int arg_count = 0;

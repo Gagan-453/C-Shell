@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include "execute.h"
 #include "hop.h"
@@ -10,6 +11,7 @@
 #include "peek.h"
 #include "locate.h"
 #include "external.h"
+#include "activities.h"
 #include "jobs.h"
 
 #define MAX_STAGES 256
@@ -17,27 +19,27 @@
 #define IOBUF      4096
 
 typedef struct {
-    Token *words;  
+    Token *words;
     int    nwords;
     char  *in_files[MAX_REDIR];
     int    nin;
-    char  *out_files[MAX_REDIR]; 
+    char  *out_files[MAX_REDIR];
     int    out_append[MAX_REDIR];
-    int    out_fds[MAX_REDIR]; 
+    int    out_fds[MAX_REDIR];
     int    nout;
 } Stage;
 
-// Changed to return int (0 = success, 1 = failure)
 static int route_command(TokenList *tlist) {
     if (tlist->count == 0) return 0;
 
     char *cmd = tlist->tokens[0].value;
 
-    if (strcmp(cmd, "hop") == 0)         { execute_hop(tlist); return 0; }
-    else if (strcmp(cmd, "reveal") == 0) { execute_reveal(tlist); return 0; }
-    else if (strcmp(cmd, "peek") == 0)   { execute_peek(tlist); return 0; }
-    else if (strcmp(cmd, "locate") == 0) { execute_locate(tlist); return 0; }
-    else                                 { return execute_external(tlist); } 
+    if (strcmp(cmd, "hop") == 0)          { execute_hop(tlist); return 0; }
+    else if (strcmp(cmd, "reveal") == 0)  { execute_reveal(tlist); return 0; }
+    else if (strcmp(cmd, "peek") == 0)    { execute_peek(tlist); return 0; }
+    else if (strcmp(cmd, "locate") == 0)  { execute_locate(tlist); return 0; }
+    else if (strcmp(cmd, "activities") == 0) { execute_activities(tlist); return 0; }
+    else                                   return execute_external(tlist);
 }
 
 static int apply_inputs(Stage *s, int *saved_stdin) {
@@ -50,7 +52,7 @@ static int apply_inputs(Stage *s, int *saved_stdin) {
 
     for (int i = 0; i < s->nin; i++) {
         int fd = open(s->in_files[i], O_RDONLY);
-        if (fd < 0) { 
+        if (fd < 0) {
             fprintf(stderr, "cshell: no such file or directory\n");
             close(tmp);
             return -1;
@@ -102,7 +104,6 @@ static void finish_outputs(Stage *s, int saved_stdout, int out_tmp) {
     close(out_tmp);
 }
 
-// Changed to return int
 static int run_stage(Stage *s) {
     int saved_stdin = -1, saved_stdout = -1, out_tmp = -1;
 
@@ -113,53 +114,25 @@ static int run_stage(Stage *s) {
     }
 
     TokenList tl = { s->words, s->nwords, s->nwords, 0 };
-    int status = route_command(&tl); // Capture the status
+    int status = route_command(&tl);
 
     finish_outputs(s, saved_stdout, out_tmp);
     if (saved_stdin != -1) { dup2(saved_stdin, STDIN_FILENO); close(saved_stdin); }
-    
+
     return status;
 }
 
-// Renamed from execute_command to execute_pipeline, returns int
-static int execute_pipeline(TokenList *tlist, int is_bg) {
-    if (tlist->count == 0) return 0;
-
-    if (is_bg) {
-        char cmd_str[256] = "";
-        for (int i=0; i<tlist->count; i++) {
-            strncat(cmd_str, tlist->tokens[i].value, 255-strlen(cmd_str));
-            if (i<tlist->count - 1) strncat(cmd_str, " ", 255 - strlen(cmd_str));
-        }
-
-        pid_t bg_pid = fork();
-        if (bg_pid < 0) {
-            perror("fork"); return 1;
-        } else if (bg_pid == 0) {
-            setpgid(0, 0); // Isolate process group
-            // Disconnect STDIN from terminal so it doesn't fight for input
-            int devnull = open("/dev/null", O_RDONLY);
-            if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
-            
-            // Run the pipeline normally inside this isolated child
-            int ret = execute_pipeline(tlist, 0); 
-            exit(ret); 
-        } else {
-            // Parent registers the job and returns immediately (NO waitpid)
-            add_job(bg_pid, cmd_str);
-            return 0; 
-        }
-    }
-
-    static Stage stages[MAX_STAGES];
-    int nstages = 0;
-
+/* Splits tlist into pipeline stages, attaching each </>/>> to whichever
+ * stage was current when it was seen. On a hard grammar error (an empty
+ * stage) returns 0 and frees wordbuf itself; otherwise returns the stage
+ * count and hands wordbuf's ownership to the caller. */
+static int build_stages(TokenList *tlist, Stage *stages, Token **out_wordbuf) {
     Token *wordbuf = malloc((size_t)tlist->count * sizeof(Token));
     int wordpos = 0;
+    int nstages = 1;
 
     memset(&stages[0], 0, sizeof(Stage));
     stages[0].words = wordbuf;
-    nstages = 1;
 
     for (int i = 0; i < tlist->count; i++) {
         TokenType t = tlist->tokens[i].type;
@@ -179,8 +152,8 @@ static int execute_pipeline(TokenList *tlist, int is_bg) {
             if (i + 1 < tlist->count && tlist->tokens[i + 1].type == TOKEN_WORD) {
                 Stage *s = &stages[nstages - 1];
                 if (s->nout < MAX_REDIR) {
-                    s->out_files[s->nout]    = tlist->tokens[i + 1].value;
-                    s->out_append[s->nout]   = (t == TOKEN_GTGT);
+                    s->out_files[s->nout]  = tlist->tokens[i + 1].value;
+                    s->out_append[s->nout] = (t == TOKEN_GTGT);
                     s->nout++;
                 }
                 i++;
@@ -194,24 +167,25 @@ static int execute_pipeline(TokenList *tlist, int is_bg) {
     for (int i = 0; i < nstages; i++) {
         if (stages[i].nwords == 0 || stages[i].words[0].type != TOKEN_WORD) {
             free(wordbuf);
-            return 1;
+            *out_wordbuf = NULL;
+            return 0;
         }
     }
+    *out_wordbuf = wordbuf;
+    return nstages;
+}
 
-    /* --- validate every input BEFORE creating/truncating any output file --- */
+/* Validates every input file across every stage before creating/truncating
+ * any output file, so a bad "<" can never destroy a "> file" that was about
+ * to be (re)written. Returns 0 on success. */
+static int open_redirections(Stage *stages, int nstages) {
     for (int i = 0; i < nstages; i++) {
         for (int j = 0; j < stages[i].nin; j++) {
             int fd = open(stages[i].in_files[j], O_RDONLY);
-            if (fd < 0) {
-                fprintf(stderr, "cshell: no such file or directory\n");
-                free(wordbuf);
-                return 1;
-            }
+            if (fd < 0) { fprintf(stderr, "cshell: no such file or directory\n"); return -1; }
             close(fd);
         }
     }
-
-    /* --- now open the outputs --- */
     for (int i = 0; i < nstages; i++) {
         for (int j = 0; j < stages[i].nout; j++) {
             int flags = O_WRONLY | O_CREAT | (stages[i].out_append[j] ? O_APPEND : O_TRUNC);
@@ -221,17 +195,35 @@ static int execute_pipeline(TokenList *tlist, int is_bg) {
                 for (int a = 0; a <= i; a++)
                     for (int b = 0; b < stages[a].nout && !(a == i && b >= j); b++)
                         close(stages[a].out_fds[b]);
-                free(wordbuf);
-                return 1;
+                return -1;
             }
             stages[i].out_fds[j] = fd;
         }
     }
+    return 0;
+}
+
+static void close_all_outputs(Stage *stages, int nstages) {
+    for (int i = 0; i < nstages; i++)
+        for (int j = 0; j < stages[i].nout; j++) close(stages[i].out_fds[j]);
+}
+
+/* A plain foreground command line: unchanged from before this round of
+ * fixes, other than being pulled out into its own function. A single stage
+ * never forks (builtins like hop must affect the shell's own process); a
+ * real pipeline forks each stage and waits for all of them here. */
+static int execute_foreground(TokenList *tlist) {
+    static Stage stages[MAX_STAGES];
+    Token *wordbuf;
+    int nstages = build_stages(tlist, stages, &wordbuf);
+    if (nstages == 0) return 1;
+
+    if (open_redirections(stages, nstages) != 0) { free(wordbuf); return 1; }
 
     int pipeline_status = 0;
 
     if (nstages == 1) {
-        pipeline_status = run_stage(&stages[0]); 
+        pipeline_status = run_stage(&stages[0]);
     } else {
         int pipes[MAX_STAGES][2];
         for (int i = 0; i < nstages - 1; i++) {
@@ -255,27 +247,95 @@ static int execute_pipeline(TokenList *tlist, int is_bg) {
 
                 int ret = run_stage(&stages[i]);
                 for (int b = 0; b < stages[i].nout; b++) close(stages[i].out_fds[b]);
-                exit(ret); // Child exits with the stage's return code
+                exit(ret);
             }
         }
 
         for (int i = 0; i < nstages - 1; i++) { close(pipes[i][0]); close(pipes[i][1]); }
-        
+
         for (int i = 0; i < nstages; i++) {
             int status;
             wait(&status);
-            // If any stage fails, the pipeline fails
-            if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
-                pipeline_status = 1;
-            }
+            if (WIFEXITED(status) && WEXITSTATUS(status) != 0) pipeline_status = 1;
         }
     }
 
-    for (int i = 0; i < nstages; i++)
-        for (int j = 0; j < stages[i].nout; j++) close(stages[i].out_fds[j]);
-
+    close_all_outputs(stages, nstages);
     free(wordbuf);
     return pipeline_status;
+}
+
+static int execute_background(TokenList *tlist) {
+    static Stage stages[MAX_STAGES];
+    Token *wordbuf;
+    int nstages = build_stages(tlist, stages, &wordbuf);
+    if (nstages == 0) return 1;
+
+    if (open_redirections(stages, nstages) != 0) { free(wordbuf); return 1; }
+
+    int pipes[MAX_STAGES][2];
+    for (int i = 0; i < nstages - 1; i++) {
+        if (pipe(pipes[i]) < 0) {
+            perror("pipe");
+            close_all_outputs(stages, nstages);
+            free(wordbuf);
+            return 1;
+        }
+    }
+
+    sigset_t block_set, old_set;
+    sigemptyset(&block_set);
+    sigaddset(&block_set, SIGCHLD);
+
+    pid_t pgid = 0;
+
+    for (int i = 0; i < nstages; i++) {
+        sigprocmask(SIG_BLOCK, &block_set, &old_set);
+
+        pid_t pid = fork();
+        if (pid < 0) {
+            perror("fork");
+            sigprocmask(SIG_SETMASK, &old_set, NULL);
+            continue;
+        }
+
+        if (pid == 0) {
+            sigprocmask(SIG_SETMASK, &old_set, NULL);   /* children run unblocked */
+            setpgid(0, i == 0 ? 0 : pgid);               /* child's own call (E1.1) */
+
+            if (i == 0) {                                /* D2.12: no terminal input */
+                int devnull = open("/dev/null", O_RDONLY);
+                if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
+            }
+            if (i > 0)           dup2(pipes[i - 1][0], STDIN_FILENO);
+            if (i < nstages - 1) dup2(pipes[i][1], STDOUT_FILENO);
+            for (int j = 0; j < nstages - 1; j++) {
+                close(pipes[j][0]);
+                close(pipes[j][1]);
+            }
+            for (int a = 0; a < nstages; a++)
+                if (a != i)
+                    for (int b = 0; b < stages[a].nout; b++) close(stages[a].out_fds[b]);
+
+            exit(run_stage(&stages[i]));
+        }
+
+        if (i == 0) {
+            pgid = pid;
+            setpgid(pid, pid);
+            jobs_start_bg(pid, stages[0].words[0].value);
+        } else {
+            setpgid(pid, pgid);
+            jobs_add_bg_proc(pgid, pid, stages[i].words[0].value);
+        }
+
+        sigprocmask(SIG_SETMASK, &old_set, NULL);
+    }
+
+    for (int i = 0; i < nstages - 1; i++) { close(pipes[i][0]); close(pipes[i][1]); }
+    close_all_outputs(stages, nstages);
+    free(wordbuf);
+    return 0;
 }
 
 void execute_command(TokenList *tlist) {
@@ -290,18 +350,15 @@ void execute_command(TokenList *tlist) {
 
                 TokenList segment;
                 segment.tokens = &tlist->tokens[start];
-                segment.count = count;
-                segment.error = tlist->error;
+                segment.count  = count;
+                segment.error  = tlist->error;
+
+                int ret = is_bg ? execute_background(&segment) : execute_foreground(&segment);
+
                 
-                int ret = execute_pipeline(&segment, is_bg);
-                
-                // Break if execution faile
-                if (!is_bg && ret != 0) {
-                    break;
-                }
+                if (!is_bg && ret != 0) break;
             }
             start = i + 1;
         }
     }
-    check_background_jobs();
 }

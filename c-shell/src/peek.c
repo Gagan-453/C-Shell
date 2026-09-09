@@ -6,185 +6,195 @@
 #include <sys/stat.h>
 #include "peek.h"
 
-static void peek_normal(FILE *f, int show_lines) {
+#define CHUNK 4096
+
+/* Prints one line (without its newline). Numbers only non-empty lines.
+   `num` is the line's original 1-based non-empty index. */
+static void emit_line(const char *s, size_t len, int show_lines, int num) {
+    if (show_lines && len > 0) {
+        printf("%d ", num);
+    }
+    fwrite(s, 1, len, stdout);
+    putchar('\n');
+}
+
+/* ---------- forward (no -r) ---------- */
+static void peek_normal(FILE *f, int show_lines, int *counter) {
     char *line = NULL;
     size_t len = 0;
-    int line_num = 1;
-    ssize_t read;
-    
-    while ((read = getline(&line, &len, f)) != -1) {
-        int empty = (read == 0) || (read == 1 && line[0] == '\n');
-        if (show_lines && !empty) {
-            printf("%d ", line_num++);
-        }
-        printf("%s", line);
-        if (line[read - 1] != '\n') {
-            printf("\n");
-        }
+    ssize_t n;
+
+    while ((n = getline(&line, &len, f)) != -1) {
+        if (n > 0 && line[n - 1] == '\n') n--;      /* strip newline */
+        if (n > 0) (*counter)++;                    /* only non-empty lines count */
+        emit_line(line, (size_t)n, show_lines, *counter);
     }
     free(line);
 }
 
-static void peek_reverse_stream(FILE *f, int show_lines) {
+/* ---------- reverse, non-seekable (stdin / pipe): buffering allowed ---------- */
+static void peek_reverse_stream(FILE *f, int show_lines, int *counter) {
     char **lines = NULL;
-    int capacity = 16;
-    int count = 0;
+    size_t *lens = NULL;
+    int capacity = 16, count = 0;
     lines = malloc(capacity * sizeof(char *));
-    
+    lens  = malloc(capacity * sizeof(size_t));
+
     char *line = NULL;
     size_t len = 0;
-    ssize_t read;
-    
-    while ((read = getline(&line, &len, f)) != -1) {
+    ssize_t n;
+
+    while ((n = getline(&line, &len, f)) != -1) {
+        if (n > 0 && line[n - 1] == '\n') n--;
         if (count >= capacity) {
             capacity *= 2;
             lines = realloc(lines, capacity * sizeof(char *));
+            lens  = realloc(lens,  capacity * sizeof(size_t));
         }
-        lines[count++] = strdup(line);
+        lines[count] = malloc((size_t)n + 1);
+        memcpy(lines[count], line, (size_t)n);
+        lines[count][n] = '\0';
+        lens[count] = (size_t)n;
+        count++;
     }
     free(line);
-    
+
+    /* original numbers: assign forwards, print backwards */
+    int *nums = malloc((size_t)(count > 0 ? count : 1) * sizeof(int));
+    for (int i = 0; i < count; i++) {
+        if (lens[i] > 0) (*counter)++;
+        nums[i] = *counter;
+    }
     for (int i = count - 1; i >= 0; i--) {
-        if (show_lines) {
-            printf("%d ", i + 1);
-        }
-        printf("%s", lines[i]);
-        if (lines[i][strlen(lines[i]) - 1] != '\n') {
-            printf("\n");
-        }
+        emit_line(lines[i], lens[i], show_lines, nums[i]);
         free(lines[i]);
     }
+    free(nums);
+    free(lens);
     free(lines);
 }
 
-static int count_lines(int fd) {
-    lseek(fd, 0, SEEK_SET);
-    char buf[4096];
-    int lines = 0;
-    ssize_t bytes;
-    int last_was_nl = 1;
-    
-    while ((bytes = read(fd, buf, sizeof(buf))) > 0) {
-        for (ssize_t i = 0; i < bytes; i++) {
-            if (buf[i] == '\n') lines++;
+/* ---------- reverse, seekable (regular file): lseek, no full load ---------- */
+static void peek_reverse_seekable(int fd, int show_lines, int *counter) {
+    off_t size = lseek(fd, 0, SEEK_END);
+    if (size <= 0) return;
+
+    /* a single trailing newline terminates the last line, it does not start a new one */
+    char last;
+    lseek(fd, size - 1, SEEK_SET);
+    if (read(fd, &last, 1) == 1 && last == '\n') size--;
+    if (size == 0) { emit_line("", 0, show_lines, *counter); return; }
+
+    /* pass 1: count non-empty lines so the last line's number is known up front */
+    int nonempty = 0;
+    {
+        char b[CHUNK];
+        ssize_t n;
+        off_t remaining = size;
+        int cur_len = 0;
+        lseek(fd, 0, SEEK_SET);
+        while (remaining > 0 &&
+               (n = read(fd, b, (size_t)(remaining < CHUNK ? remaining : CHUNK))) > 0) {
+            remaining -= n;
+            for (ssize_t i = 0; i < n; i++) {
+                if (b[i] == '\n') { if (cur_len > 0) nonempty++; cur_len = 0; }
+                else cur_len++;
+            }
         }
-        if (bytes > 0) last_was_nl = (buf[bytes - 1] == '\n');
+        if (cur_len > 0) nonempty++;
     }
-    if (!last_was_nl) lines++;
-    return lines;
-}
+    int num = *counter + nonempty;
+    *counter += nonempty;
 
-static void peek_reverse_seekable(int fd, int show_lines) {
-    int total_lines = 1;
-    if (show_lines) total_lines = count_lines(fd);
-
-    off_t pos = lseek(fd, 0, SEEK_END);
-    if (pos == 0) return;
-
-    char buf[4096];
-    char *leftover = malloc(1);
-    leftover[0] = '\0';
-
-    int is_last_char = 1;
-    off_t file_size = pos;
+    /* pass 2: walk the file backwards one chunk at a time */
+    char buf[CHUNK];
+    char *tail = malloc(1);
+    size_t tail_len = 0;
+    off_t pos = size;
 
     while (pos > 0) {
-        size_t to_read = (pos > 4096) ? 4096 : pos;
-        pos -= to_read;
+        size_t chunk = (size_t)(pos > CHUNK ? CHUNK : pos);
+        pos -= chunk;
         lseek(fd, pos, SEEK_SET);
-        ssize_t bytes = read(fd, buf, to_read);
+        ssize_t got = read(fd, buf, chunk);
+        if (got <= 0) break;
 
-        ssize_t chunk_end = bytes;
-        for (ssize_t i = bytes - 1; i >= 0; i--) {
-            if (buf[i] == '\n') {
-                if (is_last_char && i == bytes - 1 && pos + to_read == (size_t)file_size) {
-                     chunk_end = i;
-                     is_last_char = 0;
-                     continue;
-                }
-                
-                if (show_lines) printf("%d ", total_lines--);
-                
-                for (ssize_t j = i + 1; j < chunk_end; j++) {
-                    putchar(buf[j]);
-                }
-                printf("%s\n", leftover);
-                
-                free(leftover);
-                leftover = malloc(1);
-                leftover[0] = '\0';
-                
-                chunk_end = i;
-            }
-            is_last_char = 0;
+        ssize_t end = got;
+        for (ssize_t i = got - 1; i >= 0; i--) {
+            if (buf[i] != '\n') continue;
+            size_t head_len = (size_t)(end - (i + 1));
+            char *whole = malloc(head_len + tail_len + 1);
+            memcpy(whole, buf + i + 1, head_len);
+            memcpy(whole + head_len, tail, tail_len);
+            whole[head_len + tail_len] = '\0';
+            emit_line(whole, head_len + tail_len, show_lines, num);
+            if (head_len + tail_len > 0) num--;
+            free(whole);
+            free(tail);
+            tail = malloc(1);
+            tail_len = 0;
+            end = i;
         }
-
-        if (chunk_end > 0) {
-            char *new_leftover = malloc(chunk_end + strlen(leftover) + 1);
-            memcpy(new_leftover, buf, chunk_end);
-            strcpy(new_leftover + chunk_end, leftover);
-            free(leftover);
-            leftover = new_leftover;
+        if (end > 0) { 
+            char *nt = malloc((size_t)end + tail_len + 1);
+            memcpy(nt, buf, (size_t)end);
+            memcpy(nt + end, tail, tail_len);
+            nt[(size_t)end + tail_len] = '\0';
+            free(tail);
+            tail = nt;
+            tail_len = (size_t)end + tail_len;
         }
     }
-
-    if (strlen(leftover) > 0) {
-        if (show_lines) printf("%d ", total_lines--);
-        printf("%s\n", leftover);
-    }
-    free(leftover);
+    emit_line(tail, tail_len, show_lines, num);   /* the first line of the file */
+    free(tail);
 }
 
 void execute_peek(TokenList *tlist) {
     int show_lines = 0;
     int reverse = 0;
     int files_start_idx = -1;
+    int counter = 0; 
 
     for (int i = 1; i < tlist->count; i++) {
         if (tlist->tokens[i].type != TOKEN_WORD) continue;
-        
+
         char *arg = tlist->tokens[i].value;
-        
-        if (arg[0] == '-' && strlen(arg) > 1) {
-            int is_flag = 1;
-            for (size_t j = 1; j < strlen(arg); j++) {
+
+        if (arg[0] == '-' && arg[1] != '\0') {
+            for (size_t j = 1; arg[j] != '\0'; j++) {
                 if (arg[j] != 'n' && arg[j] != 'r') {
-                    is_flag = 0;
-                    break;
+                    fprintf(stderr, "peek: invalid syntax\n");   /* Q36 */
+                    return;
                 }
             }
-            if (is_flag) {
-                for (size_t j = 1; j < strlen(arg); j++) {
-                    if (arg[j] == 'n') show_lines = 1;
-                    if (arg[j] == 'r') reverse = 1;
-                }
-                continue;
+            for (size_t j = 1; arg[j] != '\0'; j++) {
+                if (arg[j] == 'n') show_lines = 1;
+                if (arg[j] == 'r') reverse = 1;
             }
+            continue;
         }
         files_start_idx = i;
         break;
     }
 
     if (files_start_idx == -1) {
-        if (reverse) {
-            peek_reverse_stream(stdin, show_lines);
-        } else {
-            peek_normal(stdin, show_lines);
-        }
+        if (reverse) peek_reverse_stream(stdin, show_lines, &counter);
+        else         peek_normal(stdin, show_lines, &counter);
         return;
     }
 
     for (int i = files_start_idx; i < tlist->count; i++) {
         if (tlist->tokens[i].type != TOKEN_WORD) continue;
-        
+
         char *filepath = tlist->tokens[i].value;
 
         if (strcmp(filepath, "-") == 0) {
-            if (reverse) {
-                peek_reverse_stream(stdin, show_lines);
-            } else {
-                peek_normal(stdin, show_lines);
-            }
+            if (reverse) peek_reverse_stream(stdin, show_lines, &counter);
+            else         peek_normal(stdin, show_lines, &counter);
+            continue;
+        }
+        if (filepath[0] == '-') {                 /* Q36 */
+            fprintf(stderr, "peek: invalid syntax\n");
             continue;
         }
 
@@ -193,7 +203,6 @@ void execute_peek(TokenList *tlist) {
             fprintf(stderr, "peek: no such file or directory\n");
             continue;
         }
-        
         if (S_ISDIR(st.st_mode)) {
             fprintf(stderr, "peek: is a directory\n");
             continue;
@@ -201,16 +210,10 @@ void execute_peek(TokenList *tlist) {
 
         if (reverse) {
             int fd = open(filepath, O_RDONLY);
-            if (fd != -1) {
-                peek_reverse_seekable(fd, show_lines);
-                close(fd);
-            }
+            if (fd != -1) { peek_reverse_seekable(fd, show_lines, &counter); close(fd); }
         } else {
             FILE *f = fopen(filepath, "r");
-            if (f) {
-                peek_normal(f, show_lines);
-                fclose(f);
-            }
+            if (f) { peek_normal(f, show_lines, &counter); fclose(f); }
         }
     }
 }

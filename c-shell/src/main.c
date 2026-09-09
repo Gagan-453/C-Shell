@@ -14,11 +14,14 @@
 char shell_home[PATH_MAX];
 
 void sigchld_handler(int sig) {
-    int status;
-    pid_t pid;
+    (void)sig;
+    pid_t bg_pids[1024];
+    int n = jobs_collect_bg_pids(bg_pids, 1024);
 
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-        mark_job_done(pid, status);
+    for (int i = 0; i < n; i++) {
+        int status;
+        pid_t r = waitpid(bg_pids[i], &status, WNOHANG);
+        if (r > 0) jobs_on_status_change(r, status);
     }
 }
 
@@ -28,7 +31,6 @@ void shell_loop(void) {
     ssize_t read;
 
     while (1) {
-        check_background_jobs();
         print_prompt();
         read = getline(&line, &len, stdin);
         
@@ -71,7 +73,7 @@ int main(void) {
         return 1;
     }
 
-    init_jobs();
+    jobs_init();
     shell_loop();
     return 0;
 }
