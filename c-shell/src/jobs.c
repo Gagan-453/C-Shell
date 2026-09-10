@@ -1,24 +1,25 @@
 #include <stdio.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include "jobs.h"
 
 #define MAX_JOBS 256
-#define MAX_PROCS_PER_JOB 64
 
 typedef struct {
     pid_t pid;
     char cmd_name[256];
-    int state;              /* 1 Running, -1 Done (Stopped/E2 not wired up yet) */
+    int state;              /* 1 Running, 0 Stopped, -1 Done (already reaped) */
 } Proc;
 
 typedef struct {
     int job_id;
     pid_t pgid;
-    Proc procs[MAX_PROCS_PER_JOB];
+    Proc procs[JOBS_MAX_PROCS];
     int num_procs;
     int notified_done;
     int in_use;
+    char cmdline[512];      /* original command text, for `resume %n fg` (E3.11) */
 } Job;
 
 static Job jobs[MAX_JOBS];
@@ -35,18 +36,24 @@ static Job *find_by_pgid(pid_t pgid) {
     return NULL;
 }
 
+static Job *find_by_number(int job_id) {
+    for (int i = 0; i < MAX_JOBS; i++)
+        if (jobs[i].in_use && jobs[i].job_id == job_id) return &jobs[i];
+    return NULL;
+}
+
 static Job *find_free_slot(void) {
     for (int i = 0; i < MAX_JOBS; i++)
         if (!jobs[i].in_use) return &jobs[i];
     return NULL;
 }
 
-int jobs_start_bg(pid_t first_pid, const char *cmd_name) {
+int jobs_start_bg(pid_t first_pid, const char *cmd_name, const char *cmdline) {
     Job *j = find_free_slot();
     if (!j) return -1;
 
     j->in_use = 1;
-    j->job_id = next_job_id++;
+    j->job_id = next_job_id++;     /* D2.4: monotonic, never reused */
     j->pgid = first_pid;
     j->num_procs = 1;
     j->notified_done = 0;
@@ -54,8 +61,10 @@ int jobs_start_bg(pid_t first_pid, const char *cmd_name) {
     strncpy(j->procs[0].cmd_name, cmd_name, 255);
     j->procs[0].cmd_name[255] = '\0';
     j->procs[0].state = 1;
+    strncpy(j->cmdline, cmdline ? cmdline : cmd_name, 511);
+    j->cmdline[511] = '\0';
 
-    
+    /* D2.3: printed before any output the command itself might produce. */
     printf("[%d] %d\n", j->job_id, first_pid);
     fflush(stdout);
     return j->job_id;
@@ -63,7 +72,7 @@ int jobs_start_bg(pid_t first_pid, const char *cmd_name) {
 
 void jobs_add_bg_proc(pid_t pgid, pid_t pid, const char *cmd_name) {
     Job *j = find_by_pgid(pgid);
-    if (!j || j->num_procs >= MAX_PROCS_PER_JOB) return;
+    if (!j || j->num_procs >= JOBS_MAX_PROCS) return;
 
     Proc *p = &j->procs[j->num_procs++];
     p->pid = pid;
@@ -73,7 +82,7 @@ void jobs_add_bg_proc(pid_t pgid, pid_t pid, const char *cmd_name) {
 }
 
 void jobs_on_status_change(pid_t pid, int status) {
-    if (!(WIFEXITED(status) || WIFSIGNALED(status))) return;
+    if (!(WIFEXITED(status) || WIFSIGNALED(status))) return; /* stop/continue handled elsewhere */
 
     for (int i = 0; i < MAX_JOBS; i++) {
         if (!jobs[i].in_use) continue;
@@ -90,6 +99,7 @@ void jobs_on_status_change(pid_t pid, int status) {
 
             if (all_done && !j->notified_done) {
                 j->notified_done = 1;
+                /* D2.13 / E1.8: report using the first command in the job. */
                 printf("%s with pid %d exited %s\n",
                        j->procs[0].cmd_name, j->procs[0].pid,
                        WIFSIGNALED(status) ? "abnormally" : "normally");
@@ -106,7 +116,7 @@ int jobs_collect_bg_pids(pid_t *out, int max) {
     for (int i = 0; i < MAX_JOBS && n < max; i++) {
         if (!jobs[i].in_use) continue;
         for (int p = 0; p < jobs[i].num_procs && n < max; p++)
-            if (jobs[i].procs[p].state != -1) out[n++] = jobs[i].procs[p].pid;
+            if (jobs[i].procs[p].state == 1) out[n++] = jobs[i].procs[p].pid;
     }
     return n;
 }
@@ -124,7 +134,83 @@ void jobs_print_activities(void) {
         printf("[%d] pgid %d\n", j->job_id, j->pgid);
         for (int p = 0; p < j->num_procs; p++) {
             if (j->procs[p].state == -1) continue;
-            printf("  %d %s %s\n", j->procs[p].pid, j->procs[p].cmd_name, "Running");
+            printf("  %d %s %s\n", j->procs[p].pid, j->procs[p].cmd_name,
+                   j->procs[p].state == 0 ? "Stopped" : "Running");
         }
     }
+}
+
+int jobs_has_stopped_jobs(void) {
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (!jobs[i].in_use) continue;
+        for (int p = 0; p < jobs[i].num_procs; p++)
+            if (jobs[i].procs[p].state == 0) return 1;
+    }
+    return 0;
+}
+
+void jobs_kill_all(void) {
+    for (int i = 0; i < MAX_JOBS; i++)
+        if (jobs[i].in_use) kill(-jobs[i].pgid, SIGHUP); /* negative pid -> whole group */
+}
+
+int jobs_add_stopped_fg(pid_t pgid, int num_procs, const pid_t *pids,
+                         char names[][256], const char *cmdline) {
+    Job *j = find_free_slot();
+    if (!j) return -1;
+    if (num_procs > JOBS_MAX_PROCS) num_procs = JOBS_MAX_PROCS;
+
+    j->in_use = 1;
+    j->job_id = next_job_id++;
+    j->pgid = pgid;
+    j->num_procs = num_procs;
+    j->notified_done = 0;
+
+    for (int i = 0; i < num_procs; i++) {
+        j->procs[i].pid = pids[i];
+        strncpy(j->procs[i].cmd_name, names[i], 255);
+        j->procs[i].cmd_name[255] = '\0';
+        j->procs[i].state = 0; /* Stopped */
+    }
+    strncpy(j->cmdline, cmdline ? cmdline : (num_procs ? names[0] : ""), 511);
+    j->cmdline[511] = '\0';
+    return j->job_id;
+}
+
+int jobs_resume_bg(int job_number) {
+    Job *j = find_by_number(job_number);
+    if (!j) return -1;
+
+    kill(-j->pgid, SIGCONT);
+    for (int p = 0; p < j->num_procs; p++)
+        if (j->procs[p].state != -1) j->procs[p].state = 1;
+    j->notified_done = 0;
+
+    /* E3.10 */
+    printf("[%d] + Running    %s\n", j->job_id, j->procs[0].cmd_name);
+    fflush(stdout);
+    return 0;
+}
+
+int jobs_take_for_fg(int job_number, JobSnapshot *out) {
+    Job *j = find_by_number(job_number);
+    if (!j) return -1;
+
+    kill(-j->pgid, SIGCONT);
+
+    out->job_id = j->job_id;
+    out->pgid = j->pgid;
+    out->num_procs = 0;
+    for (int p = 0; p < j->num_procs; p++) {
+        if (j->procs[p].state == -1) continue;
+        out->pids[out->num_procs] = j->procs[p].pid;
+        strncpy(out->names[out->num_procs], j->procs[p].cmd_name, 255);
+        out->names[out->num_procs][255] = '\0';
+        out->num_procs++;
+    }
+    strncpy(out->cmdline, j->cmdline, 511);
+    out->cmdline[511] = '\0';
+
+    j->in_use = 0; /* now owned by the caller's foreground wait loop */
+    return 0;
 }

@@ -3,7 +3,6 @@
 #include <string.h>
 #include <unistd.h>
 #include <limits.h>
-#include <sys/wait.h>
 #include <sys/stat.h>
 #include "external.h"
 
@@ -35,7 +34,7 @@ static char* resolve_command_path(const char* cmd) {
         char cwd[PATH_MAX];
         if (getcwd(cwd, sizeof(cwd)) != NULL) {
             char full_path[PATH_MAX];
-            
+
            int n = snprintf(full_path, PATH_MAX, "%s/%s", cwd, search_cmd);
            if (n > 0 && n < PATH_MAX && is_executable(full_path)) {
               return strdup(full_path);
@@ -62,6 +61,17 @@ static char* resolve_command_path(const char* cmd) {
     return NULL;
 }
 
+/* Resolves and execve()s the command directly -- it never forks. Every
+ * caller (execute.c's run_stage(), always reached inside a child that
+ * execute.c already forked specifically to run this one stage, whether a
+ * standalone foreground command, one stage of a pipeline, or a background
+ * job) is itself the dedicated process meant to become this command, so
+ * there is exactly one fork per external command, and this function either
+ * replaces that process's image (success) or hands back a status for the
+ * caller's exit(run_stage(...)) to propagate (failure) -- it must NEVER
+ * call exit()/fork() itself for the "not found" case, only return, or a
+ * caller that runs this inline (there is none today, but the contract
+ * matters) could be killed outright instead of just failing this command. */
 int execute_external(TokenList *tlist) {
     char *cmd_name = tlist->tokens[0].value;
     char *resolved_path = resolve_command_path(cmd_name);
@@ -69,7 +79,11 @@ int execute_external(TokenList *tlist) {
     // if there is no path for the given command
     if (resolved_path == NULL) {
         fprintf(stderr, "cshell: command not found (%s)\n", cmd_name);
-        return 1;
+        return 127; /* traditional shell "command not found" sentinel --
+                       execute.c checks specifically for this exit code to
+                       decide whether a `;`-chain should stop (D1.3/D1.4);
+                       an ordinary nonzero exit from a program that DID run
+                       must not be confused with this. */
     }
 
     int arg_count = 0;
@@ -91,23 +105,12 @@ int execute_external(TokenList *tlist) {
 
     fflush(stdout);
 
-    pid_t pid = fork();
+    execv(resolved_path, argv);
 
-    if (pid < 0) {
-        perror("fork failed");
-    } else if (pid == 0) {
-        execv(resolved_path, argv);
-        perror("execv failed"); 
-        exit(EXIT_FAILURE);
-    } else {
-        int status;
-        waitpid(pid, &status, 0);
-    }
-
-    free(resolved_path);
-    for (int i = 0; i < arg_count; i++) {
-        free(argv[i]);
-    }
-    free(argv);
-    return 0; //successful execution
+    /* Only reached if execv() itself failed (e.g. permissions changed out
+     * from under us between the access() check above and now). We are
+     * already the dedicated child for this command, so exiting here is
+     * correct -- it ends only this one process, not the shell. */
+    perror("execv failed");
+    exit(EXIT_FAILURE);
 }

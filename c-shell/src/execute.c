@@ -4,6 +4,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <errno.h>
 #include <sys/wait.h>
 #include "execute.h"
 #include "hop.h"
@@ -12,11 +13,28 @@
 #include "locate.h"
 #include "external.h"
 #include "activities.h"
+#include "resume.h"
 #include "jobs.h"
+#include "shell.h"
 
 #define MAX_STAGES 256
 #define MAX_REDIR  256
 #define IOBUF      4096
+#define CMD_NOT_FOUND_STATUS 127  /* external.c's exit code when resolution
+                                     fails -- the traditional shell sentinel
+                                     for "failed to start" (D1.3/D1.4),
+                                     distinguishable from a program's own
+                                     ordinary nonzero exit status. */
+
+/* Set by execute_alarm_handler (installed by main() as the SIGALRM
+ * handler) so execute_wait_foreground can tell a real timeout apart from
+ * any other reason waitpid() might have returned EINTR. */
+volatile sig_atomic_t g_execute_alarm_fired = 0;
+
+void execute_alarm_handler(int sig) {
+    (void)sig;
+    g_execute_alarm_fired = 1;
+}
 
 typedef struct {
     Token *words;
@@ -29,6 +47,15 @@ typedef struct {
     int    nout;
 } Stage;
 
+/* Every builtin that can appear as a standalone foreground command (no `|`)
+ * and must therefore run directly in the shell's own process -- see
+ * is_builtin_name() below for why. */
+static int is_builtin_name(const char *cmd) {
+    return strcmp(cmd, "hop") == 0 || strcmp(cmd, "reveal") == 0 ||
+           strcmp(cmd, "peek") == 0 || strcmp(cmd, "locate") == 0 ||
+           strcmp(cmd, "activities") == 0 || strcmp(cmd, "resume") == 0;
+}
+
 static int route_command(TokenList *tlist) {
     if (tlist->count == 0) return 0;
 
@@ -39,6 +66,7 @@ static int route_command(TokenList *tlist) {
     else if (strcmp(cmd, "peek") == 0)    { execute_peek(tlist); return 0; }
     else if (strcmp(cmd, "locate") == 0)  { execute_locate(tlist); return 0; }
     else if (strcmp(cmd, "activities") == 0) { execute_activities(tlist); return 0; }
+    else if (strcmp(cmd, "resume") == 0)  { execute_resume(tlist); return 0; }
     else                                   return execute_external(tlist);
 }
 
@@ -208,79 +236,61 @@ static void close_all_outputs(Stage *stages, int nstages) {
         for (int j = 0; j < stages[i].nout; j++) close(stages[i].out_fds[j]);
 }
 
-/* A plain foreground command line: unchanged from before this round of
- * fixes, other than being pulled out into its own function. A single stage
- * never forks (builtins like hop must affect the shell's own process); a
- * real pipeline forks each stage and waits for all of them here. */
-static int execute_foreground(TokenList *tlist) {
-    static Stage stages[MAX_STAGES];
-    Token *wordbuf;
-    int nstages = build_stages(tlist, stages, &wordbuf);
-    if (nstages == 0) return 1;
+/* Rebuilds the pipeline's original command text (words and operators,
+ * space-separated) for two purposes: the message printed if a freshly
+ * launched foreground job gets stopped (E2.5), and `resume %n fg`'s
+ * pre-wait echo of a job started long ago (E3.11, via jobs_start_bg /
+ * jobs_add_stopped_fg storing this same text). */
+static void reconstruct_cmdline(TokenList *tlist, char *buf, size_t bufsz) {
+    size_t used = 0;
+    buf[0] = '\0';
 
-    if (open_redirections(stages, nstages) != 0) { free(wordbuf); return 1; }
-
-    int pipeline_status = 0;
-
-    if (nstages == 1) {
-        pipeline_status = run_stage(&stages[0]);
-    } else {
-        int pipes[MAX_STAGES][2];
-        for (int i = 0; i < nstages - 1; i++) {
-            if (pipe(pipes[i]) < 0) { perror("pipe"); nstages = i + 1; break; }
+    for (int i = 0; i < tlist->count; i++) {
+        const char *piece;
+        switch (tlist->tokens[i].type) {
+            case TOKEN_PIPE: piece = "|";  break;
+            case TOKEN_LT:   piece = "<";  break;
+            case TOKEN_GT:   piece = ">";  break;
+            case TOKEN_GTGT: piece = ">>"; break;
+            default:         piece = tlist->tokens[i].value; break;
         }
-
-        for (int i = 0; i < nstages; i++) {
-            pid_t pid = fork();
-            if (pid < 0) { perror("fork"); continue; }
-
-            if (pid == 0) {
-                if (i > 0)              dup2(pipes[i - 1][0], STDIN_FILENO);
-                if (i < nstages - 1)    dup2(pipes[i][1], STDOUT_FILENO);
-                for (int j = 0; j < nstages - 1; j++) {
-                    close(pipes[j][0]);
-                    close(pipes[j][1]);
-                }
-                for (int a = 0; a < nstages; a++)
-                    if (a != i)
-                        for (int b = 0; b < stages[a].nout; b++) close(stages[a].out_fds[b]);
-
-                int ret = run_stage(&stages[i]);
-                for (int b = 0; b < stages[i].nout; b++) close(stages[i].out_fds[b]);
-                exit(ret);
-            }
-        }
-
-        for (int i = 0; i < nstages - 1; i++) { close(pipes[i][0]); close(pipes[i][1]); }
-
-        for (int i = 0; i < nstages; i++) {
-            int status;
-            wait(&status);
-            if (WIFEXITED(status) && WEXITSTATUS(status) != 0) pipeline_status = 1;
-        }
+        size_t plen = strlen(piece);
+        if (used + plen + 2 >= bufsz) break;
+        if (used > 0) buf[used++] = ' ';
+        memcpy(buf + used, piece, plen);
+        used += plen;
+        buf[used] = '\0';
     }
-
-    close_all_outputs(stages, nstages);
-    free(wordbuf);
-    return pipeline_status;
 }
 
-static int execute_background(TokenList *tlist) {
-    static Stage stages[MAX_STAGES];
-    Token *wordbuf;
-    int nstages = build_stages(tlist, stages, &wordbuf);
-    if (nstages == 0) return 1;
-
-    if (open_redirections(stages, nstages) != 0) { free(wordbuf); return 1; }
-
+/* Forks each stage of `stages` into one shared new process group -- the
+ * first stage's own pid becomes the pgid, exactly as E1.1 requires, using
+ * the standard double setpgid() (once in the child, once in the parent) so
+ * neither side can race the other over whether the pgid exists yet. Every
+ * external stage execve()s directly (see external.c -- there is exactly
+ * one fork per stage, never two); a builtin stage runs inline in that
+ * stage's own child, which then exits with its return status (so e.g.
+ * `hop` inside a pipe only ever affects that child, per the doubts doc's
+ * Q43). Every child resets SIGINT/SIGTSTP/SIGTTOU/SIGTTIN to their default
+ * disposition right after fork -- E2.1 only asks the *shell* to survive
+ * these signals, an exec'd child must react to them normally.
+ *
+ * When `background` is set, the first child's stdin is /dev/null (D2.12,
+ * so a bg job can never steal terminal input) and each stage is registered
+ * with jobs.c (jobs_start_bg / jobs_add_bg_proc) while SIGCHLD is still
+ * blocked for that fork, so a child that exits immediately can never be
+ * "lost" before jobs.c knows about it.
+ *
+ * On success, *out_pgid is the new pgid and pids[]/names[] (both sized for
+ * at least nstages entries) are filled in launch order. Returns 0 on
+ * success, -1 if the pipes themselves could not be created.
+ */
+static int fork_stages(Stage *stages, int nstages, int background,
+                        const char *cmdline, pid_t *out_pgid,
+                        pid_t *pids, char names[][256]) {
     int pipes[MAX_STAGES][2];
     for (int i = 0; i < nstages - 1; i++) {
-        if (pipe(pipes[i]) < 0) {
-            perror("pipe");
-            close_all_outputs(stages, nstages);
-            free(wordbuf);
-            return 1;
-        }
+        if (pipe(pipes[i]) < 0) { perror("pipe"); return -1; }
     }
 
     sigset_t block_set, old_set;
@@ -296,14 +306,20 @@ static int execute_background(TokenList *tlist) {
         if (pid < 0) {
             perror("fork");
             sigprocmask(SIG_SETMASK, &old_set, NULL);
+            pids[i] = -1;
             continue;
         }
 
         if (pid == 0) {
-            sigprocmask(SIG_SETMASK, &old_set, NULL);   /* children run unblocked */
-            setpgid(0, i == 0 ? 0 : pgid);               /* child's own call (E1.1) */
+            sigprocmask(SIG_SETMASK, &old_set, NULL);
+            setpgid(0, i == 0 ? 0 : pgid);
 
-            if (i == 0) {                                /* D2.12: no terminal input */
+            signal(SIGINT, SIG_DFL);
+            signal(SIGTSTP, SIG_DFL);
+            signal(SIGTTOU, SIG_DFL);
+            signal(SIGTTIN, SIG_DFL);
+
+            if (background && i == 0) {
                 int devnull = open("/dev/null", O_RDONLY);
                 if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
             }
@@ -320,19 +336,147 @@ static int execute_background(TokenList *tlist) {
             exit(run_stage(&stages[i]));
         }
 
+        pids[i] = pid;
+        strncpy(names[i], stages[i].words[0].value, 255);
+        names[i][255] = '\0';
+
         if (i == 0) {
             pgid = pid;
             setpgid(pid, pid);
-            jobs_start_bg(pid, stages[0].words[0].value);
+            if (background) jobs_start_bg(pid, names[0], cmdline);
         } else {
             setpgid(pid, pgid);
-            jobs_add_bg_proc(pgid, pid, stages[i].words[0].value);
+            if (background) jobs_add_bg_proc(pgid, pid, names[i]);
         }
 
         sigprocmask(SIG_SETMASK, &old_set, NULL);
     }
 
     for (int i = 0; i < nstages - 1; i++) { close(pipes[i][0]); close(pipes[i][1]); }
+    *out_pgid = pgid;
+    return 0;
+}
+
+int execute_wait_foreground(pid_t pgid, int num_procs, pid_t *pids,
+                             char names[][256], const char *cmdline,
+                             int timeout_secs) {
+    if (shell_is_interactive) tcsetpgrp(STDIN_FILENO, pgid);
+
+    g_execute_alarm_fired = 0;
+    if (timeout_secs > 0) alarm((unsigned)timeout_secs);
+
+    int alive[MAX_STAGES];
+    for (int i = 0; i < num_procs; i++) alive[i] = 1;
+    int remaining = num_procs;
+    int pipeline_status = 0;  
+    int stopped = 0;
+
+    while (remaining > 0) {
+        int status;
+        errno = 0;
+        pid_t w = waitpid(-pgid, &status, WUNTRACED);
+        if (w < 0) {
+            if (errno == EINTR) {
+                if (timeout_secs > 0 && g_execute_alarm_fired) break;
+                continue;
+            }
+            break; /* ECHILD: nothing left of this group to wait for */
+        }
+        if (WIFSTOPPED(status)) { stopped = 1; break; } 
+        for (int i = 0; i < num_procs; i++) {
+            if (pids[i] == w && alive[i]) {
+                alive[i] = 0;
+                remaining--;
+                if (WIFEXITED(status) && WEXITSTATUS(status) == CMD_NOT_FOUND_STATUS)
+                    pipeline_status = 1;
+                break;
+            }
+        }
+    }
+
+    if (timeout_secs > 0) alarm(0);
+
+    if (timeout_secs > 0 && g_execute_alarm_fired && !stopped && remaining > 0) {
+        kill(-pgid, SIGTERM); 
+        fprintf(stderr, "resume: job timed out\n");
+        pipeline_status = 1;
+    } else if (stopped) {
+        pid_t left_pids[MAX_STAGES];
+        char left_names[MAX_STAGES][256];
+        int nleft = 0;
+        for (int i = 0; i < num_procs; i++) {
+            if (!alive[i]) continue;
+            left_pids[nleft] = pids[i];
+            strncpy(left_names[nleft], names[i], 255);
+            left_names[nleft][255] = '\0';
+            nleft++;
+        }
+        int job_id = jobs_add_stopped_fg(pgid, nleft, left_pids, left_names, cmdline);
+        printf("[%d] + Stopped    %s\n", job_id, nleft ? left_names[0] : "");
+        fflush(stdout);
+        pipeline_status = 1;
+    }
+
+    if (shell_is_interactive) tcsetpgrp(STDIN_FILENO, shell_pgid); 
+
+    return pipeline_status;
+}
+
+
+static int execute_foreground(TokenList *tlist) {
+    static Stage stages[MAX_STAGES];
+    Token *wordbuf;
+    int nstages = build_stages(tlist, stages, &wordbuf);
+    if (nstages == 0) return 1;
+
+    if (open_redirections(stages, nstages) != 0) { free(wordbuf); return 1; }
+
+    if (nstages == 1 && is_builtin_name(stages[0].words[0].value)) {
+        int status = run_stage(&stages[0]);
+        close_all_outputs(stages, nstages);
+        free(wordbuf);
+        return status;
+    }
+
+    pid_t pids[MAX_STAGES];
+    char names[MAX_STAGES][256];
+    pid_t pgid;
+    if (fork_stages(stages, nstages, /*background=*/0, NULL, &pgid, pids, names) != 0) {
+        close_all_outputs(stages, nstages);
+        free(wordbuf);
+        return 1;
+    }
+
+    char cmdline[512];
+    reconstruct_cmdline(tlist, cmdline, sizeof(cmdline));
+
+    int pipeline_status = execute_wait_foreground(pgid, nstages, pids, names, cmdline, 0);
+
+    close_all_outputs(stages, nstages);
+    free(wordbuf);
+    return pipeline_status;
+}
+
+static int execute_background(TokenList *tlist) {
+    static Stage stages[MAX_STAGES];
+    Token *wordbuf;
+    int nstages = build_stages(tlist, stages, &wordbuf);
+    if (nstages == 0) return 1;
+
+    if (open_redirections(stages, nstages) != 0) { free(wordbuf); return 1; }
+
+    char cmdline[512];
+    reconstruct_cmdline(tlist, cmdline, sizeof(cmdline));
+
+    pid_t pids[MAX_STAGES];
+    char names[MAX_STAGES][256];
+    pid_t pgid;
+    if (fork_stages(stages, nstages, /*background=*/1, cmdline, &pgid, pids, names) != 0) {
+        close_all_outputs(stages, nstages);
+        free(wordbuf);
+        return 1;
+    }
+
     close_all_outputs(stages, nstages);
     free(wordbuf);
     return 0;
@@ -355,7 +499,6 @@ void execute_command(TokenList *tlist) {
 
                 int ret = is_bg ? execute_background(&segment) : execute_foreground(&segment);
 
-                
                 if (!is_bg && ret != 0) break;
             }
             start = i + 1;
