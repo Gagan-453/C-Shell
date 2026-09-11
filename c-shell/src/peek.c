@@ -208,9 +208,12 @@ void execute_peek(TokenList *tlist) {
             continue;
         }
 
-        if (reverse) {
+        if (reverse && S_ISREG(st.st_mode)) {           /* B3.2: seekable -> lseek */
             int fd = open(filepath, O_RDONLY);
             if (fd != -1) { peek_reverse_seekable(fd, show_lines, &counter); close(fd); }
+        } else if (reverse) {                           /* B3.2: FIFO/tty/... -> buffer */
+            FILE *f = fopen(filepath, "r");
+            if (f) { peek_reverse_stream(f, show_lines, &counter); fclose(f); }
         } else {
             FILE *f = fopen(filepath, "r");
             if (f) { peek_normal(f, show_lines, &counter); fclose(f); }

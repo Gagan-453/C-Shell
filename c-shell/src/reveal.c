@@ -14,9 +14,11 @@ static int compare_strings(const void *a, const void *b) {
     return strcmp(*(const char **)a, *(const char **)b);
 }
 
+/* Q30: names containing blanks are quoted the way `ls` does it, i.e. with
+ * single quotes. Q27 / B2.6: the trailing '/' is only for -t. */
 static void print_entry(const char *name, int is_dir, int mark_dir) {
     int quote = (strpbrk(name, " \t") != NULL);
-    printf("%s%s%s%s\n", quote ? "\"" : "", name, quote ? "\"" : "",
+    printf("%s%s%s%s\n", quote ? "'" : "", name, quote ? "'" : "",
            (is_dir && mark_dir) ? "/" : "");
 }
 
@@ -131,13 +133,11 @@ void execute_reveal(TokenList *tlist) {
         target_set = 1;
     }
 
+    /* B2.7: anything that is not an existing directory -- including a
+     * regular file -- is "no such directory". */
     struct stat st;
-    if (stat(target, &st) == 0) {
-        if (S_ISDIR(st.st_mode)) {
-            reveal_dir(target, "", show_hidden, recursive);
-        } else {
-            printf("%s\n", target); 
-        }
+    if (stat(target, &st) == 0 && S_ISDIR(st.st_mode)) {
+        reveal_dir(target, "", show_hidden, recursive);
     } else {
         fprintf(stderr, "reveal: no such directory\n");
     }
