@@ -37,14 +37,25 @@ void execute_hop(TokenList *tlist) {
         if (strcmp(arg, "~") == 0) {
             strcpy(target, home);
         } else if (strcmp(arg, "-") == 0) {
+            /* B1: "-" is a no-op when there is no previous directory yet,
+             * same as ".." at the root -- not an error. */
             if (strlen(prev_dir) == 0) {
-                fprintf(stderr, "hop: no such directory\n");
-                return;
+                continue;
             }
             strcpy(target, prev_dir);
         } else if (arg[0] == '~' && arg[1] == '/') {
             snprintf(target, PATH_MAX, "%s%s", home, arg + 1);
-        }else {
+        } else {
+            /* A WORD token can be far longer than PATH_MAX (the lexer's
+             * buffer is 8192 bytes), so copying it into a PATH_MAX-sized
+             * buffer unconditionally is a stack overflow -- `hop` on a long
+             * enough argument used to crash the whole shell (verified:
+             * stack smashing / SIGABRT). No real path can be this long
+             * anyway, so treat it the same as a nonexistent directory. */
+            if (strlen(arg) >= sizeof(target)) {
+                fprintf(stderr, "hop: no such directory\n");
+                return;
+            }
             strcpy(target, arg);
         }
 

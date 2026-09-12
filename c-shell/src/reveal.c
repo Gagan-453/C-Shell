@@ -128,6 +128,16 @@ void execute_reveal(TokenList *tlist) {
             }
             strcpy(target, prev);
         } else {
+            /* A WORD token can be far longer than PATH_MAX (the lexer's
+             * buffer is 8192 bytes), so copying it into a PATH_MAX-sized
+             * buffer unconditionally is a stack overflow -- `reveal` on a
+             * long enough argument used to crash the whole shell (verified:
+             * SIGSEGV). No real path can be this long anyway, so treat it
+             * the same as a nonexistent directory. */
+            if (strlen(arg) >= sizeof(target)) {
+                fprintf(stderr, "reveal: no such directory\n");
+                return;
+            }
             strcpy(target, arg);
         }
         target_set = 1;
