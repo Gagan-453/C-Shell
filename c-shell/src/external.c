@@ -14,7 +14,11 @@ static int is_executable(const char* path) {
     return 0;
 }
 
-static char* resolve_command_path(const char* cmd) {
+/* Exported (see external.h) so snoop can resolve a command with exactly the
+ * same rules the shell itself uses -- cwd first unless the name is prefixed
+ * with '%', then $PATH -- instead of falling back to execvp's plain PATH
+ * search. Returns a malloc'd path, or NULL if nothing executable matched. */
+char* resolve_command_path(const char* cmd) {
     // if the command includes / search for executable at the exact location
     if (strchr(cmd, '/')!=NULL) {
         if (is_executable(cmd)) {
@@ -72,18 +76,22 @@ static char* resolve_command_path(const char* cmd) {
  * call exit()/fork() itself for the "not found" case, only return, or a
  * caller that runs this inline (there is none today, but the contract
  * matters) could be killed outright instead of just failing this command. */
+const char *command_display_name(const char *cmd) {
+    return (cmd[0] == '%') ? cmd + 1 : cmd;
+}
+
 int execute_external(TokenList *tlist) {
     char *cmd_name = tlist->tokens[0].value;
     char *resolved_path = resolve_command_path(cmd_name);
 
     // if there is no path for the given command
     if (resolved_path == NULL) {
-        fprintf(stderr, "cshell: command not found (%s)\n", cmd_name);
-        return 127; /* traditional shell "command not found" sentinel --
-                       execute.c checks specifically for this exit code to
-                       decide whether a `;`-chain should stop (D1.3/D1.4);
-                       an ordinary nonzero exit from a program that DID run
-                       must not be confused with this. */
+        fprintf(stderr, "cshell: command not found (%s)\n", command_display_name(cmd_name)); /* C1.5 */
+        return 127; /* traditional shell "command not found" exit code. The
+                       `;`-chain decision (D1.3) is NOT taken from this: a
+                       standalone command is resolved in the parent before
+                       forking (execute.c), and a failing pipeline stage
+                       never stops the chain (C4.8). */
     }
 
     int arg_count = 0;
