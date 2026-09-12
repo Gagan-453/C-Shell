@@ -1,3 +1,6 @@
+/* The reveal builtin: lists a directory, optionally including hidden
+ * entries and optionally descending into subdirectories. */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,12 +17,16 @@ static int compare_strings(const void *a, const void *b) {
     return strcmp(*(const char **)a, *(const char **)b);
 }
 
+/* Prints one entry, quoting names that contain blanks. The trailing
+ * slash marks directories and is only used in the recursive listing. */
 static void print_entry(const char *name, int is_dir, int mark_dir) {
     int quote = (strpbrk(name, " \t") != NULL);
     printf("%s%s%s%s\n", quote ? "'" : "", name, quote ? "'" : "",
            (is_dir && mark_dir) ? "/" : "");
 }
 
+/* Lists one directory in name order, recursing if asked. `prefix` is the
+ * path built up so far, which nested entries are printed relative to. */
 static void reveal_dir(const char *base_path, const char *prefix, int show_hidden, int recursive) {
     DIR *dir = opendir(base_path);
     if (!dir) {
@@ -37,6 +44,8 @@ static void reveal_dir(const char *base_path, const char *prefix, int show_hidde
         if (!show_hidden && entry->d_name[0] == '.') {
             continue;
         }
+        /* "." and ".." are never listed, which also stops the recursion
+         * from walking back up into itself. */
         if (show_hidden && (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)) {
             continue;
         }
@@ -49,12 +58,13 @@ static void reveal_dir(const char *base_path, const char *prefix, int show_hidde
     }
     closedir(dir);
 
+    /* Sorted on the bare name, before any trailing slash is added. */
     qsort(entries, count, sizeof(char *), compare_strings);
 
     for (int i = 0; i < count; i++) {
         char full_path[PATH_MAX];
         char print_name[PATH_MAX];
-        
+
         snprintf(full_path, PATH_MAX, "%s/%s", base_path, entries[i]);
         snprintf(print_name, PATH_MAX, "%s%s", prefix, entries[i]);
 
@@ -65,6 +75,8 @@ static void reveal_dir(const char *base_path, const char *prefix, int show_hidde
 
             print_entry(print_name, is_dir, recursive);
 
+            /* Symlinked directories are listed but not entered, since a
+             * link pointing at an ancestor would recurse forever. */
             if (is_dir && recursive && !is_symlink) {
                 char new_prefix[PATH_MAX];
                 int np = snprintf(new_prefix, PATH_MAX, "%s/", print_name);
@@ -77,6 +89,7 @@ static void reveal_dir(const char *base_path, const char *prefix, int show_hidde
     free(entries);
 }
 
+/* reveal [-a] [-t] [~|.|..|-|path] -- at most one path, after the flags. */
 void execute_reveal(TokenList *tlist) {
     int show_hidden = 0;
     int recursive = 0;
@@ -86,9 +99,16 @@ void execute_reveal(TokenList *tlist) {
 
     for (int i = 1; i < tlist->count; i++) {
         if (tlist->tokens[i].type != TOKEN_WORD) continue;
-        
+
         char *arg = tlist->tokens[i].value;
-            
+
+        /* Flags come before the path, so once the path has been seen
+         * anything else -- a second path or a late flag -- is invalid. */
+        if (target_set) {
+            fprintf(stderr, "reveal: invalid syntax\n");
+            return;
+        }
+
         if (arg[0] == '-' && strlen(arg) > 1) {
             int is_flag = 1;
             for (size_t j = 1; j < strlen(arg); j++) {
@@ -102,6 +122,7 @@ void execute_reveal(TokenList *tlist) {
                 fprintf(stderr, "reveal: invalid syntax\n");
                 return;
             }
+            /* Flags accumulate, so repeats and combinations are harmless. */
             for (size_t j = 1; j < strlen(arg); j++) {
                 if (arg[j] == 'a') show_hidden = 1;
                 if (arg[j] == 't') recursive = 1;
@@ -109,11 +130,6 @@ void execute_reveal(TokenList *tlist) {
             continue;
          }
 
-        if (target_set) {
-            fprintf(stderr, "reveal: invalid syntax\n");
-            return;
-        }
-        
         if (strcmp(arg, "~") == 0) {
             if (home) strcpy(target, home);
         } else if (arg[0] == '~' && arg[1] == '/') {
@@ -126,6 +142,8 @@ void execute_reveal(TokenList *tlist) {
             }
             strcpy(target, prev);
         } else {
+            /* A word can be longer than PATH_MAX, so copying it in blindly
+             * would overflow target; no such path can exist anyway. */
             if (strlen(arg) >= sizeof(target)) {
                 fprintf(stderr, "reveal: no such directory\n");
                 return;
@@ -135,6 +153,8 @@ void execute_reveal(TokenList *tlist) {
         target_set = 1;
     }
 
+    /* Anything that is not an existing directory, a regular file
+     * included, is reported the same way. */
     struct stat st;
     if (stat(target, &st) == 0 && S_ISDIR(st.st_mode)) {
         reveal_dir(target, "", show_hidden, recursive);

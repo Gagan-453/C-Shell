@@ -494,9 +494,6 @@ void execute_wait_foreground(int job_id, pid_t pgid, int num_procs, pid_t *pids,
     if (shell_is_interactive) tcsetpgrp(STDIN_FILENO, shell_pgid);
 }
 
-/* Runs one segment and waits for it. Returns non-zero only when the shell
- * could not start the command at all, which is what stops a `;` chain;
- * a command that ran and failed returns 0. */
 static int execute_foreground(TokenList *tlist) {
     static Stage stages[MAX_STAGES];
     Token *wordbuf;
@@ -514,8 +511,7 @@ static int execute_foreground(TokenList *tlist) {
         return 0;
     }
 
-    /* Resolved before forking: a child's exit code cannot distinguish
-     * "never started" from a program that ran and exited with 127. */
+    
     if (nstages == 1) {
         char *path = resolve_command_path(stages[0].words[0].value);
         if (path == NULL) {
