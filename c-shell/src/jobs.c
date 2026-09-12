@@ -1,3 +1,7 @@
+/* Job table: tracks background and stopped process groups, reaps their
+ * children from the SIGCHLD handler, and queues completion messages for
+ * the main loop to print. */
+
 #include <stdio.h>
 #include <string.h>
 #include <signal.h>
@@ -25,17 +29,17 @@ typedef struct {
     Proc  procs[JOBS_MAX_PROCS];
     int   num_procs;
     int   in_use;
-    char  cmdline[512];     /* original command text (E2.5, E3.10, E3.11) */
+    char  cmdline[512];     /* text of the command, for status messages */
 } Job;
 
 static Job jobs[MAX_JOBS];
 static int next_job_id = 1;
 
-/* Completion-message queue, filled by the SIGCHLD handler, drained by main. */
+/* Completion messages, filled by the handler and drained by the main loop. */
 static char notes[MAX_NOTES][NOTE_LEN];
 static volatile sig_atomic_t note_count = 0;
 
-/* Timed-out jobs' pids: reaped silently (E3.6). */
+/* Pids of killed jobs: no longer listed, but still ours to reap. */
 static pid_t orphans[MAX_ORPHANS];
 static int   n_orphans = 0;
 
@@ -52,7 +56,7 @@ static void restore_mask(const sigset_t *old) {
     sigprocmask(SIG_SETMASK, old, NULL);
 }
 
-/* ---------- async-signal-safe string building (no snprintf in a handler) ---------- */
+/* ---------- string building that is safe inside a signal handler ---------- */
 
 static size_t put_str(char *buf, size_t pos, const char *s) {
     while (*s && pos + 1 < NOTE_LEN) buf[pos++] = *s++;
@@ -70,7 +74,7 @@ static size_t put_long(char *buf, size_t pos, long v) {
     return pos;
 }
 
-/* D2.8 / D2.9 message text, queued for the main loop to print. */
+/* Builds one completion line and leaves it for the main loop. */
 static void queue_note(const char *name, pid_t pid, int abnormal) {
     if (note_count >= MAX_NOTES) return;
     char *b = notes[note_count];
@@ -111,13 +115,14 @@ void jobs_init(void) {
 
 /* ---------- creation ---------- */
 
+/* Creates a job for a new background pipeline and announces it. */
 int jobs_start_bg(pid_t first_pid, const char *cmd_name, const char *cmdline) {
     Job *j = find_free_slot();
     if (!j) return -1;
 
     memset(j, 0, sizeof(*j));
     j->in_use = 1;
-    j->job_id = next_job_id++;     /* D2.4: monotonic, never reused */
+    j->job_id = next_job_id++;     /* ids only ever increase within a session */
     j->pgid = first_pid;
     j->num_procs = 1;
     j->procs[0].pid = first_pid;
@@ -125,13 +130,14 @@ int jobs_start_bg(pid_t first_pid, const char *cmd_name, const char *cmdline) {
     j->procs[0].state = PROC_RUNNING;
     strncpy(j->cmdline, cmdline ? cmdline : cmd_name, 511);
 
-    /* D2.3: the child is held on a sync pipe until after this line is out
-     * (see fork_stages in execute.c), so this always precedes its output. */
+    /* The child waits on a pipe until this line is out, so the job number
+     * always appears before any output the command produces. */
     printf("[%d] %d\n", j->job_id, (int)first_pid);
     fflush(stdout);
     return j->job_id;
 }
 
+/* Adds a later stage of a background pipeline to its existing job. */
 void jobs_add_bg_proc(pid_t pgid, pid_t pid, const char *cmd_name) {
     Job *j = find_by_pgid(pgid);
     if (!j || j->num_procs >= JOBS_MAX_PROCS) return;
@@ -144,6 +150,8 @@ void jobs_add_bg_proc(pid_t pgid, pid_t pid, const char *cmd_name) {
     p->status = 0;
 }
 
+/* Takes over a foreground pipeline that was just stopped. A job coming
+ * back from the foreground keeps the number it already had. */
 int jobs_add_stopped_fg(int job_id, pid_t pgid, int num_procs, const pid_t *pids,
                         char names[][256], const char *cmdline) {
     sigset_t old;
@@ -169,6 +177,7 @@ int jobs_add_stopped_fg(int job_id, pid_t pgid, int num_procs, const pid_t *pids
     return j->job_id;
 }
 
+/* Remembers pids that are no longer jobs so they do not become zombies. */
 void jobs_add_orphans(const pid_t *pids, int n) {
     sigset_t old;
     block_sigchld(&old);
@@ -179,9 +188,11 @@ void jobs_add_orphans(const pid_t *pids, int n) {
 
 /* ---------- state changes (handler context or SIGCHLD blocked) ---------- */
 
+/* Folds one waitpid() status into a process, and reports the job once
+ * every process in it has finished. */
 static void apply_status(Job *j, Proc *p, int status) {
-    if (WIFSTOPPED(status))   { p->state = PROC_STOPPED; return; }  /* SIGTTIN, ping 19 ... */
-    if (WIFCONTINUED(status)) { p->state = PROC_RUNNING; return; }  /* ping 18 ... */
+    if (WIFSTOPPED(status))   { p->state = PROC_STOPPED; return; }
+    if (WIFCONTINUED(status)) { p->state = PROC_RUNNING; return; }
     if (!(WIFEXITED(status) || WIFSIGNALED(status))) return;
 
     p->state = PROC_DONE;
@@ -190,13 +201,13 @@ static void apply_status(Job *j, Proc *p, int status) {
     for (int q = 0; q < j->num_procs; q++)
         if (j->procs[q].state != PROC_DONE) return;     /* job not finished yet */
 
-    /* Whole job finished. D2.13 / Q48: report once, for the first command,
-     * using the first command's own status (D2.8 WIFEXITED -> normally,
-     * D2.9 WIFSIGNALED -> abnormally). */
+    /* One message per job, naming the first command and using its status:
+     * exited normally if it returned, abnormally if a signal killed it. */
     queue_note(j->procs[0].cmd_name, j->procs[0].pid, WIFSIGNALED(j->procs[0].status));
     j->in_use = 0;
 }
 
+/* Applies a status obtained elsewhere, so the job table stays current. */
 void jobs_on_status_change(pid_t pid, int status) {
     for (int i = 0; i < MAX_JOBS; i++) {
         if (!jobs[i].in_use) continue;
@@ -209,11 +220,10 @@ void jobs_on_status_change(pid_t pid, int status) {
     }
 }
 
+/* Collects every pending child event without blocking. WUNTRACED and
+ * WCONTINUED keep stopped and continued jobs visible; each pid is drained
+ * in a loop because several signals can arrive as one delivery. */
 void jobs_sigchld_reap(void) {
-    /* D2.7: WNOHANG so the shell never blocks here. WUNTRACED/WCONTINUED so
-     * a background process stopped by SIGTTIN (E1 example) or by `ping`
-     * shows up as Stopped/Running in `activities`. Each pid is drained in a
-     * loop because several SIGCHLDs can coalesce into one delivery. */
     for (int i = 0; i < MAX_JOBS; i++) {
         for (int p = 0; jobs[i].in_use && p < jobs[i].num_procs; p++) {
             Proc *pr = &jobs[i].procs[p];
@@ -240,6 +250,7 @@ void jobs_sigchld_reap(void) {
     }
 }
 
+/* Prints and clears the queued completion messages. */
 void jobs_flush_notifications(void) {
     sigset_t old;
     block_sigchld(&old);
@@ -255,12 +266,13 @@ int jobs_notifications_pending(void) {
 
 /* ---------- queries / commands ---------- */
 
+/* Lists every live job, its group and its processes. */
 void jobs_print_activities(void) {
     sigset_t old;
     block_sigchld(&old);
 
-    /* E1.6: oldest first. Slots are re-used, so slot order is NOT launch
-     * order; job ids are monotonic, so sort by id. */
+    /* Slots get re-used, so table order is not launch order; sorting by
+     * the ever-increasing job id puts the oldest job first. */
     int idx[MAX_JOBS];
     int n = 0;
     for (int i = 0; i < MAX_JOBS; i++) {
@@ -275,13 +287,13 @@ void jobs_print_activities(void) {
         int any_alive = 0;
         for (int p = 0; p < j->num_procs; p++)
             if (j->procs[p].state != PROC_DONE) any_alive = 1;
-        if (!any_alive) continue;                               /* E1.7 */
+        if (!any_alive) continue;
 
-        printf("[%d] pgid %d\n", j->job_id, (int)j->pgid);     /* E1.5 group line */
+        printf("[%d] pgid %d\n", j->job_id, (int)j->pgid);
         for (int p = 0; p < j->num_procs; p++) {
-            if (j->procs[p].state == PROC_DONE) continue;       /* E1.7 */
+            if (j->procs[p].state == PROC_DONE) continue;
             printf("  %d  %s  %s\n", (int)j->procs[p].pid, j->procs[p].cmd_name,
-                   j->procs[p].state == PROC_STOPPED ? "Stopped" : "Running"); /* E1.4 */
+                   j->procs[p].state == PROC_STOPPED ? "Stopped" : "Running");
         }
     }
     fflush(stdout);
@@ -301,17 +313,19 @@ int jobs_has_stopped_jobs(void) {
     return found;
 }
 
+/* Hangs up every remaining job as the shell exits. */
 void jobs_kill_all(void) {
     sigset_t old;
     block_sigchld(&old);
     for (int i = 0; i < MAX_JOBS; i++) {
         if (!jobs[i].in_use) continue;
-        kill(-jobs[i].pgid, SIGHUP);    /* E2.10: negative pid -> whole group */
-        kill(-jobs[i].pgid, SIGCONT);   /* a stopped process only acts on SIGHUP once continued */
+        kill(-jobs[i].pgid, SIGHUP);    /* negative pid: the whole group */
+        kill(-jobs[i].pgid, SIGCONT);   /* a stopped process acts on it only once resumed */
     }
     restore_mask(&old);
 }
 
+/* Returns 0 if this pid is one of the shell's own live processes. */
 int jobs_has_pid(pid_t pid) {
     sigset_t old;
     block_sigchld(&old);
@@ -334,22 +348,25 @@ int jobs_lookup_pgid_by_number(int job_number, pid_t *out_pgid) {
     return j ? 0 : -1;
 }
 
+/* Continues a stopped job in the background and marks it running. */
 int jobs_resume_bg(int job_number) {
     sigset_t old;
     block_sigchld(&old);
     Job *j = find_by_number(job_number);
     if (!j) { restore_mask(&old); return -1; }
 
-    kill(-j->pgid, SIGCONT);                                   /* E3.2 */
+    kill(-j->pgid, SIGCONT);
     for (int p = 0; p < j->num_procs; p++)
-        if (j->procs[p].state != PROC_DONE) j->procs[p].state = PROC_RUNNING;  /* E3.4 */
+        if (j->procs[p].state != PROC_DONE) j->procs[p].state = PROC_RUNNING;
 
-    printf("[%d] + Running    %s\n", j->job_id, j->cmdline);  /* E3.10 */
+    printf("[%d] + Running    %s\n", j->job_id, j->cmdline);
     fflush(stdout);
     restore_mask(&old);
     return 0;
 }
 
+/* Copies a job out of the table and drops it, handing its processes to
+ * the caller's foreground wait so the two never reap the same child. */
 int jobs_take_for_fg(int job_number, JobSnapshot *out) {
     sigset_t old;
     block_sigchld(&old);
@@ -369,7 +386,7 @@ int jobs_take_for_fg(int job_number, JobSnapshot *out) {
     strncpy(out->cmdline, j->cmdline, 511);
     out->cmdline[511] = '\0';
 
-    j->in_use = 0;   /* now owned by the caller's foreground wait loop */
+    j->in_use = 0;
     restore_mask(&old);
     return 0;
 }

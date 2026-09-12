@@ -3,8 +3,7 @@
 
 #include "lexer.h"
 
-/* Part F1: "spy [pid]" -- lists a process's open files, read out of the
- * /proc filesystem. With no argument it reports on the shell itself. */
+/* Lists a process's open files from /proc, defaulting to the shell. */
 void execute_spy(TokenList *tlist);
 
 #endif

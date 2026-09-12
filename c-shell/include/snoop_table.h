@@ -1,11 +1,9 @@
 #ifndef SNOOP_TABLE_H
 #define SNOOP_TABLE_H
 
-/* Part F2 syscall-number lookup table (Q59: "you may choose the contents
- * of the lookup table ... it should contain a reasonable number of common
- * syscalls"). Numbers are architecture specific, so the table is selected
- * at compile time; anything missing prints as syscall_N (F2.7), which is
- * also what happens wholesale on an architecture with no table here. */
+/* Maps syscall numbers to names for the trace summary. The numbering is
+ * architecture specific, so the table is chosen at compile time; a number
+ * that is not listed is printed as syscall_N instead. */
 
 typedef struct {
     long nr;

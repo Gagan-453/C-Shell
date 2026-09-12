@@ -1,3 +1,5 @@
+/* External commands: finds the program a name refers to and execs it. */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,10 +16,10 @@ static int is_executable(const char* path) {
     return 0;
 }
 
-/* Exported (see external.h) so snoop can resolve a command with exactly the
- * same rules the shell itself uses -- cwd first unless the name is prefixed
- * with '%', then $PATH -- instead of falling back to execvp's plain PATH
- * search. Returns a malloc'd path, or NULL if nothing executable matched. */
+/* Resolves a command name to a path: a name containing '/' is used as is,
+ * otherwise the current directory is tried before $PATH, and a leading
+ * '%' skips the current directory. Returns a malloc'd path, or NULL.
+ * Shared with snoop so both resolve names the same way. */
 char* resolve_command_path(const char* cmd) {
     // if the command includes / search for executable at the exact location
     if (strchr(cmd, '/')!=NULL) {
@@ -65,17 +67,7 @@ char* resolve_command_path(const char* cmd) {
     return NULL;
 }
 
-/* Resolves and execve()s the command directly -- it never forks. Every
- * caller (execute.c's run_stage(), always reached inside a child that
- * execute.c already forked specifically to run this one stage, whether a
- * standalone foreground command, one stage of a pipeline, or a background
- * job) is itself the dedicated process meant to become this command, so
- * there is exactly one fork per external command, and this function either
- * replaces that process's image (success) or hands back a status for the
- * caller's exit(run_stage(...)) to propagate (failure) -- it must NEVER
- * call exit()/fork() itself for the "not found" case, only return, or a
- * caller that runs this inline (there is none today, but the contract
- * matters) could be killed outright instead of just failing this command. */
+/* The name as the user typed it, without the '%' lookup prefix. */
 const char *command_display_name(const char *cmd) {
     return (cmd[0] == '%') ? cmd + 1 : cmd;
 }
@@ -86,12 +78,8 @@ int execute_external(TokenList *tlist) {
 
     // if there is no path for the given command
     if (resolved_path == NULL) {
-        fprintf(stderr, "cshell: command not found (%s)\n", command_display_name(cmd_name)); /* C1.5 */
-        return 127; /* traditional shell "command not found" exit code. The
-                       `;`-chain decision (D1.3) is NOT taken from this: a
-                       standalone command is resolved in the parent before
-                       forking (execute.c), and a failing pipeline stage
-                       never stops the chain (C4.8). */
+        fprintf(stderr, "cshell: command not found (%s)\n", command_display_name(cmd_name));
+        return 127; /* the conventional "command not found" status */
     }
 
     int arg_count = 0;
@@ -115,10 +103,9 @@ int execute_external(TokenList *tlist) {
 
     execv(resolved_path, argv);
 
-    /* Only reached if execv() itself failed (e.g. permissions changed out
-     * from under us between the access() check above and now). We are
-     * already the dedicated child for this command, so exiting here is
-     * correct -- it ends only this one process, not the shell. */
+    /* Only reached if the exec itself failed, e.g. permissions changed
+     * between the check above and now. This process exists solely to
+     * become the command, so ending it here affects nothing else. */
     perror("execv failed");
     exit(EXIT_FAILURE);
 }

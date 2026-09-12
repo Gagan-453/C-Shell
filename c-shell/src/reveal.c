@@ -14,8 +14,6 @@ static int compare_strings(const void *a, const void *b) {
     return strcmp(*(const char **)a, *(const char **)b);
 }
 
-/* Q30: names containing blanks are quoted the way `ls` does it, i.e. with
- * single quotes. Q27 / B2.6: the trailing '/' is only for -t. */
 static void print_entry(const char *name, int is_dir, int mark_dir) {
     int quote = (strpbrk(name, " \t") != NULL);
     printf("%s%s%s%s\n", quote ? "'" : "", name, quote ? "'" : "",
@@ -128,12 +126,6 @@ void execute_reveal(TokenList *tlist) {
             }
             strcpy(target, prev);
         } else {
-            /* A WORD token can be far longer than PATH_MAX (the lexer's
-             * buffer is 8192 bytes), so copying it into a PATH_MAX-sized
-             * buffer unconditionally is a stack overflow -- `reveal` on a
-             * long enough argument used to crash the whole shell (verified:
-             * SIGSEGV). No real path can be this long anyway, so treat it
-             * the same as a nonexistent directory. */
             if (strlen(arg) >= sizeof(target)) {
                 fprintf(stderr, "reveal: no such directory\n");
                 return;
@@ -143,8 +135,6 @@ void execute_reveal(TokenList *tlist) {
         target_set = 1;
     }
 
-    /* B2.7: anything that is not an existing directory -- including a
-     * regular file -- is "no such directory". */
     struct stat st;
     if (stat(target, &st) == 0 && S_ISDIR(st.st_mode)) {
         reveal_dir(target, "", show_hidden, recursive);

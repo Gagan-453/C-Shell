@@ -1,83 +1,64 @@
+/* Interface to the job table.
+ *
+ * Only background and stopped processes live here. A running foreground
+ * pipeline is waited for directly by execute.c, and the SIGCHLD handler
+ * only ever reaps pids found in this table, so the two can never compete
+ * for the same child; jobs_add_stopped_fg() and jobs_take_for_fg() are
+ * where ownership crosses that line.
+ *
+ * Completion messages are queued rather than printed by the handler,
+ * because printf() is not safe in signal context. */
+
 #ifndef JOBS_H
 #define JOBS_H
 
 #include <sys/types.h>
 
-/* Job / process-group tracking (Part D2, Part E1, Part E2, Part E3, Part E4).
- *
- * Only BACKGROUND and STOPPED processes are registered here. A foreground
- * pipeline that is still running is waited for directly by execute.c's own
- * waitpid() loop, so keeping those pids out of this table means the SIGCHLD
- * handler (which only ever reaps pids it finds in this table) can never
- * race that direct wait -- the two never compete for the same child. The
- * instant a foreground pipeline stops (Ctrl-Z) or a job is handed to
- * `resume ... fg`, ownership of its pids crosses that same boundary in one
- * direction or the other (see jobs_add_stopped_fg / jobs_take_for_fg).
- *
- * Completion messages (D2.8 / D2.9) are NOT printed from the signal handler.
- * The handler only reaps and queues the text; the main loop prints the queue
- * right before it draws the next prompt (jobs_flush_notifications). This is
- * what makes D2.11 hold ("report after the foreground process terminates")
- * and keeps printf() out of signal context (it is not async-signal-safe).
- */
-
 #define JOBS_MAX_PROCS 64
 
 void jobs_init(void);
 
-/* Called by the parent immediately after fork()ing the FIRST process of a
- * background pipeline, with SIGCHLD still blocked. Creates the job (pgid
- * == pid), prints "[job_number] pid" right there (D2.3), remembers the
- * pipeline's full command line, and returns the new job's id. */
+/* Creates a job for a background pipeline and prints its number and pid.
+ * Call right after forking the first stage, with SIGCHLD blocked. */
 int jobs_start_bg(pid_t first_pid, const char *cmd_name, const char *cmdline);
 
-/* Called by the parent once per remaining stage of a background pipeline,
- * right after fork()ing that stage, still with SIGCHLD blocked. */
+/* Adds one more stage to that job, under the same conditions. */
 void jobs_add_bg_proc(pid_t pgid, pid_t pid, const char *cmd_name);
 
-/* Body of the SIGCHLD handler (D2.6 / D2.7): waitpid(pid, WNOHANG |
- * WUNTRACED | WCONTINUED) on every tracked pid, updating Running / Stopped /
- * Done state and queueing completion messages. Async-signal-safe. */
+/* Body of the SIGCHLD handler: reaps tracked pids and updates their state. */
 void jobs_sigchld_reap(void);
 
-/* Applies one waitpid() status for `pid` to the table. Used by the reaper
- * above, and by snoop (which consumes a traced job's exit status itself).
- * Must be called from the handler or with SIGCHLD blocked. */
+/* Applies a status obtained elsewhere, e.g. by snoop tracing a job.
+ * Call from the handler or with SIGCHLD blocked. */
 void jobs_on_status_change(pid_t pid, int status);
 
-/* Prints and clears every queued completion message. Called by the main
- * loop just before print_prompt(). */
+/* Prints and clears the queued completion messages. */
 void jobs_flush_notifications(void);
 
 /* Non-zero if messages are queued. Call with SIGCHLD blocked. */
 int jobs_notifications_pending(void);
 
-/* Part E1: "activities" builtin. */
+/* Lists the live jobs and their processes. */
 void jobs_print_activities(void);
 
-/* Part E2.7: true if any tracked job has at least one Stopped process. */
+/* True if any tracked job has a stopped process. */
 int jobs_has_stopped_jobs(void);
 
-/* Part E2.10: SIGHUP (then SIGCONT, so stopped jobs can act on it) to every
- * tracked job's process group. Does not wait for them. */
+/* Hangs up every job, without waiting for them. */
 void jobs_kill_all(void);
 
-/* Registers a foreground pipeline that was just stopped by Ctrl-Z (E2.5).
- * `job_id` > 0 re-uses an existing number (a job that came back through
- * `resume %n fg` and was stopped again keeps its number); 0 allocates a
- * fresh one. Returns the job id. */
+/* Takes over a foreground pipeline that was just stopped. Pass the job's
+ * existing number to keep it, or 0 to allocate a fresh one. */
 int jobs_add_stopped_fg(int job_id, pid_t pgid, int num_procs, const pid_t *pids,
                         char names[][256], const char *cmdline);
 
-/* E3.6: pids of a timed-out (SIGTERM'd) job. They are no longer jobs, but
- * they are still our children, so the SIGCHLD handler reaps them silently
- * instead of leaving zombies behind. */
+/* Keeps reaping pids that are no longer jobs, so they leave no zombies. */
 void jobs_add_orphans(const pid_t *pids, int n);
 
-/* Part E3.4 / E3.10: `resume %n bg`. Returns 0, or -1 if no such job. */
+/* Continues a stopped job in the background. Returns -1 if there is none. */
 int jobs_resume_bg(int job_number);
 
-/* Part E4 target resolution (only processes this shell spawned, E4.8). */
+/* Target lookups, limited to processes this shell started. */
 int jobs_has_pid(pid_t pid);
 int jobs_lookup_pgid_by_number(int job_number, pid_t *out_pgid);
 
@@ -91,11 +72,9 @@ typedef struct {
     char cmdline[512];
 } JobSnapshot;
 
-/* Part E3.3: `resume %n fg`. Removes the job from this table (it is now
- * owned by the caller's foreground wait loop) and fills *out. Does NOT send
- * SIGCONT -- the caller must first hand the job the terminal, then continue
- * it (otherwise the job may read the tty before it owns it and get SIGTTIN).
- * Returns 0, or -1 if no such job. */
+/* Removes a job from the table and fills *out with it. Deliberately does
+ * not continue the job: the caller has to give it the terminal first, or
+ * it may be stopped again the moment it reads. Returns -1 if no such job. */
 int jobs_take_for_fg(int job_number, JobSnapshot *out);
 
 #endif

@@ -1,3 +1,6 @@
+/* The peek builtin: prints files or standard input, optionally numbering
+ * the lines and optionally in reverse order. */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,8 +11,8 @@
 
 #define CHUNK 4096
 
-/* Prints one line (without its newline). Numbers only non-empty lines.
-   `num` is the line's original 1-based non-empty index. */
+/* Prints one line without its newline. `num` is its position counting
+ * only non-empty lines, which are the only ones that get numbered. */
 static void emit_line(const char *s, size_t len, int show_lines, int num) {
     if (show_lines && len > 0) {
         printf("%d ", num);
@@ -18,7 +21,7 @@ static void emit_line(const char *s, size_t len, int show_lines, int num) {
     putchar('\n');
 }
 
-/* ---------- forward (no -r) ---------- */
+/* Streams a source out in order, a line at a time. */
 static void peek_normal(FILE *f, int show_lines, int *counter) {
     char *line = NULL;
     size_t len = 0;
@@ -32,7 +35,8 @@ static void peek_normal(FILE *f, int show_lines, int *counter) {
     free(line);
 }
 
-/* ---------- reverse, non-seekable (stdin / pipe): buffering allowed ---------- */
+/* Reverses a source that cannot be seeked, such as a pipe or the
+ * terminal, which leaves no choice but to hold it all in memory. */
 static void peek_reverse_stream(FILE *f, int show_lines, int *counter) {
     char **lines = NULL;
     size_t *lens = NULL;
@@ -59,7 +63,8 @@ static void peek_reverse_stream(FILE *f, int show_lines, int *counter) {
     }
     free(line);
 
-    /* original numbers: assign forwards, print backwards */
+    /* Numbers follow the original order, so they are assigned going
+     * forwards and then printed going backwards. */
     int *nums = malloc((size_t)(count > 0 ? count : 1) * sizeof(int));
     for (int i = 0; i < count; i++) {
         if (lens[i] > 0) (*counter)++;
@@ -74,18 +79,21 @@ static void peek_reverse_stream(FILE *f, int show_lines, int *counter) {
     free(lines);
 }
 
-/* ---------- reverse, seekable (regular file): lseek, no full load ---------- */
+/* Reverses a regular file by seeking backwards through it a chunk at a
+ * time, so the whole file never has to be held in memory. */
 static void peek_reverse_seekable(int fd, int show_lines, int *counter) {
     off_t size = lseek(fd, 0, SEEK_END);
     if (size <= 0) return;
 
-    /* a single trailing newline terminates the last line, it does not start a new one */
+    /* A trailing newline ends the last line rather than starting a new
+     * empty one, so it is dropped before the file is walked. */
     char last;
     lseek(fd, size - 1, SEEK_SET);
     if (read(fd, &last, 1) == 1 && last == '\n') size--;
     if (size == 0) { emit_line("", 0, show_lines, *counter); return; }
 
-    /* pass 1: count non-empty lines so the last line's number is known up front */
+    /* Pass 1 counts the lines, since printing backwards means the highest
+     * number is needed first. */
     int nonempty = 0;
     {
         char b[CHUNK];
@@ -106,7 +114,8 @@ static void peek_reverse_seekable(int fd, int show_lines, int *counter) {
     int num = *counter + nonempty;
     *counter += nonempty;
 
-    /* pass 2: walk the file backwards one chunk at a time */
+    /* Pass 2 reads backwards; `tail` carries the piece of a line that was
+     * split across a chunk boundary. */
     char buf[CHUNK];
     char *tail = malloc(1);
     size_t tail_len = 0;
@@ -149,6 +158,7 @@ static void peek_reverse_seekable(int fd, int show_lines, int *counter) {
     free(tail);
 }
 
+/* peek [-n] [-r] [file...] -- reads standard input if given no file. */
 void execute_peek(TokenList *tlist) {
     int show_lines = 0;
     int reverse = 0;
@@ -163,7 +173,7 @@ void execute_peek(TokenList *tlist) {
         if (arg[0] == '-' && arg[1] != '\0') {
             for (size_t j = 1; arg[j] != '\0'; j++) {
                 if (arg[j] != 'n' && arg[j] != 'r') {
-                    fprintf(stderr, "peek: invalid syntax\n");   /* Q36 */
+                    fprintf(stderr, "peek: invalid syntax\n");
                     return;
                 }
             }
@@ -193,7 +203,7 @@ void execute_peek(TokenList *tlist) {
             else         peek_normal(stdin, show_lines, &counter);
             continue;
         }
-        if (filepath[0] == '-') {                 /* Q36 */
+        if (filepath[0] == '-') {   /* a lone "-" is stdin; anything else is not a name */
             fprintf(stderr, "peek: invalid syntax\n");
             continue;
         }
@@ -208,10 +218,10 @@ void execute_peek(TokenList *tlist) {
             continue;
         }
 
-        if (reverse && S_ISREG(st.st_mode)) {           /* B3.2: seekable -> lseek */
+        if (reverse && S_ISREG(st.st_mode)) {           /* seekable: walk it backwards */
             int fd = open(filepath, O_RDONLY);
             if (fd != -1) { peek_reverse_seekable(fd, show_lines, &counter); close(fd); }
-        } else if (reverse) {                           /* B3.2: FIFO/tty/... -> buffer */
+        } else if (reverse) {                           /* a fifo or device: buffer it */
             FILE *f = fopen(filepath, "r");
             if (f) { peek_reverse_stream(f, show_lines, &counter); fclose(f); }
         } else {

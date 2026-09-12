@@ -1,3 +1,6 @@
+/* Shell entry point: sets up job control and signal handling, then runs
+ * the read-parse-execute loop until end of input. */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -15,19 +18,16 @@
 
 char shell_home[PATH_MAX];
 
-/* Part E2: the shell is always its own process group leader; whether it is
- * also the terminal's controlling process (and so may call tcsetpgrp() at
- * all) depends on stdin actually being a tty -- execute.c and this file
- * check shell_is_interactive before touching the terminal, so the shell
- * still runs correctly with input piped from a file. */
+/* The shell leads its own process group, but may only touch the terminal
+ * when stdin is a tty; with input piped from a file there is no job
+ * control and every tcsetpgrp() is skipped. */
 pid_t shell_pgid;
 int shell_is_interactive;
 
-/* D2.6 / D2.7: reap only. Everything it calls is async-signal-safe (waitpid
- * and plain memory writes); the messages are printed later by the main loop.
- * errno is saved/restored because waitpid() inside a handler would otherwise
- * clobber the errno that the interrupted code (e.g. the EINTR check after
- * pselect/getline below) is about to look at. */
+/* Reaps finished children and nothing else: the completion messages are
+ * queued and printed by the main loop, since printf() is not safe here.
+ * errno is preserved because waitpid() would otherwise overwrite the
+ * value the interrupted code is about to check. */
 static void sigchld_handler(int sig) {
     (void)sig;
     int saved_errno = errno;
@@ -35,28 +35,22 @@ static void sigchld_handler(int sig) {
     errno = saved_errno;
 }
 
-/* E2.1: installed for SIGINT and SIGTSTP so the shell itself is never killed
- * or stopped by them. It only raises a flag; its real job is to make the
- * blocking pselect()/getline() in shell_loop() return EINTR instead of the
- * process dying, so the loop can redraw the prompt. A foreground job never
- * delivers these signals here: once it owns the terminal (tcsetpgrp), the
- * kernel sends terminal-generated signals to ITS process group. */
 static volatile sig_atomic_t g_prompt_interrupted = 0;
 
+/* Keeps Ctrl-C and Ctrl-Z from killing the shell: raising the flag makes
+ * the blocking wait below return EINTR so the prompt can be redrawn. A
+ * foreground job owns the terminal, so those signals go to it instead. */
 static void interactive_signal_handler(int sig) {
     (void)sig;
     g_prompt_interrupted = 1;
 }
 
-/* Blocks until stdin has a line (or EOF) ready, or until a signal arrives.
- * Returns 0 when input is ready, -1 (errno == EINTR) when interrupted by
- * Ctrl-C / Ctrl-Z at the prompt or by a background job finishing (D2.10:
- * "report its completion ... including when waiting for user input").
+/* Waits for a line on stdin, returning -1 when a signal or a finished
+ * background job should interrupt the prompt instead.
  *
- * pselect() atomically installs `orig` (SIGCHLD unblocked) for the duration
- * of the wait, so a SIGCHLD that lands between "check the queue" and "start
- * waiting" cannot be lost -- it stays pending while blocked and interrupts
- * pselect the instant the wait begins. */
+ * pselect() restores the mask with SIGCHLD unblocked for exactly the
+ * duration of the wait, so a child that exits between the queue check and
+ * the start of the wait stays pending rather than being missed. */
 static int wait_for_input(void) {
     sigset_t block, orig;
     sigemptyset(&block);
@@ -78,9 +72,8 @@ static int wait_for_input(void) {
         r = pselect(STDIN_FILENO + 1, &rfds, NULL, NULL, NULL, &orig);
         saved = errno;
         if (r >= 0 || saved != EINTR) break;
-        /* Interrupted. Redraw only for Ctrl-C/Ctrl-Z or a queued message;
-         * a SIGCHLD that changed nothing printable (one stage of a pipeline
-         * exiting, a bg job being stopped/continued) just keeps waiting. */
+        /* Redraw only if there is something to show; a child event with
+         * nothing printable just resumes waiting. */
         if (g_prompt_interrupted || jobs_notifications_pending()) break;
     }
 
@@ -90,28 +83,27 @@ static int wait_for_input(void) {
     return 0;   /* ready (or some other error: let getline() report it) */
 }
 
+/* Prompt, read, tokenize, parse, execute, repeat. */
 void shell_loop(void) {
     char *line = NULL;
     size_t len = 0;
     ssize_t nread;
-    int eof_streak = 0; /* E2.7/E2.8: consecutive "EOF while stopped jobs
-                            exist" events with no other input in between */
+    int eof_streak = 0; /* consecutive EOFs refused because jobs are stopped */
 
     while (1) {
-        jobs_flush_notifications();  /* D2.8-D2.11: queued bg completions */
-        print_prompt();              /* A1 */
+        jobs_flush_notifications();
+        print_prompt();
 
         if (wait_for_input() < 0) {
-            /* Ctrl-C/Ctrl-Z at an idle prompt (E2.1) or a bg job finished:
-             * move off the prompt line; the next iteration prints any queued
-             * messages and a fresh prompt. */
+            /* Interrupted at an idle prompt: move off the prompt line and
+             * let the next iteration redraw it. */
             printf("\n");
             fflush(stdout);
             continue;
         }
 
         errno = 0;
-        nread = getline(&line, &len, stdin);   /* A2 */
+        nread = getline(&line, &len, stdin);
 
         if (nread == -1) {
             if (errno == EINTR) {
@@ -120,27 +112,28 @@ void shell_loop(void) {
                 continue;
             }
 
-            /* Genuine EOF (Ctrl-D) on an empty line (E2.6, E2.9). */
+            /* Real end of input. The first one is refused while jobs are
+             * still stopped; a second one in a row exits anyway. */
             if (jobs_has_stopped_jobs() && eof_streak == 0) {
-                fprintf(stderr, "cshell: there are stopped jobs\n"); /* E2.7 */
+                fprintf(stderr, "cshell: there are stopped jobs\n");
                 eof_streak = 1;
                 clearerr(stdin);
                 continue;
             }
             printf("\n");
-            break; /* E2.6 (no stopped jobs) or E2.8 (second Ctrl-D) */
+            break;
         }
 
-        eof_streak = 0; /* any successfully read line resets the streak */
+        eof_streak = 0;
 
         if (line[nread - 1] == '\n') {
             line[nread - 1] = '\0';
         }
 
-        TokenList tlist = tokenize(line);      /* A3 lexer */
+        TokenList tlist = tokenize(line);
 
         if (!tlist.error) {
-            if (!parse(&tlist)) {              /* A3 grammar */
+            if (!parse(&tlist)) {
                 fprintf(stderr, "cshell: invalid syntax\n");
             } else {
                 execute_command(&tlist);
@@ -153,42 +146,39 @@ void shell_loop(void) {
 }
 
 int main(void) {
-    if (getcwd(shell_home, sizeof(shell_home)) == NULL) {   /* A1.2 */
+    /* The directory the shell starts in is what `~` means from now on. */
+    if (getcwd(shell_home, sizeof(shell_home)) == NULL) {
         perror("getcwd failed");
         return 1;
     }
 
-    /* Read stdin unbuffered. Two reasons: (1) every child the shell forks
-     * inherits a copy of stdin's userspace buffer, so a buffered stdin would
-     * leak the rest of a piped script into a builtin that reads stdin;
-     * (2) wait_for_input() uses pselect() on fd 0, which can only see data
-     * the kernel still holds -- bytes already sitting in a stdio buffer
-     * would be invisible to it. */
+    /* Unbuffered stdin: a forked child would inherit a copy of the buffer
+     * and swallow input meant for the shell, and pselect() can only see
+     * bytes the kernel still holds, not ones sitting in a stdio buffer. */
     setvbuf(stdin, NULL, _IONBF, 0);
 
     shell_pgid = getpid();
     setpgid(shell_pgid, shell_pgid); /* harmless no-op if we already are one */
     shell_is_interactive = isatty(STDIN_FILENO);
 
-    /* E2.1: SIGTTOU ignored so tcsetpgrp() from a background pgid does not
-     * stop the shell. SIGTTIN too, for the same reason on reads. Children
-     * reset both to SIG_DFL right after fork (execute.c). */
+    /* Ignored so that handing the terminal to a job, or a background read,
+     * cannot stop the shell itself. Children restore the defaults. */
     signal(SIGTTOU, SIG_IGN);
     signal(SIGTTIN, SIG_IGN);
 
-    if (shell_is_interactive) tcsetpgrp(STDIN_FILENO, shell_pgid); /* E2 baseline */
+    if (shell_is_interactive) tcsetpgrp(STDIN_FILENO, shell_pgid);
 
     struct sigaction sa_int;
     sa_int.sa_handler = interactive_signal_handler;
     sigemptyset(&sa_int.sa_mask);
-    sa_int.sa_flags = 0; /* no SA_RESTART: pselect()/getline() must return EINTR */
+    sa_int.sa_flags = 0; /* no SA_RESTART: the prompt wait must see EINTR */
     if (sigaction(SIGINT, &sa_int, NULL) == -1)  { perror("sigaction"); return 1; }
     if (sigaction(SIGTSTP, &sa_int, NULL) == -1) { perror("sigaction"); return 1; }
 
     struct sigaction sa_alarm;
     sa_alarm.sa_handler = execute_alarm_handler;
     sigemptyset(&sa_alarm.sa_mask);
-    sa_alarm.sa_flags = 0; /* no SA_RESTART: the fg wait loop must see EINTR (E3.5) */
+    sa_alarm.sa_flags = 0; /* no SA_RESTART: the timeout must break the wait */
     if (sigaction(SIGALRM, &sa_alarm, NULL) == -1) { perror("sigaction"); return 1; }
 
     jobs_init();   /* before the SIGCHLD handler can ever look at the table */
@@ -196,15 +186,14 @@ int main(void) {
     struct sigaction sa_chld;
     sa_chld.sa_handler = sigchld_handler;
     sigemptyset(&sa_chld.sa_mask);
-    /* SA_RESTART: a bg job finishing must not make read()/waitpid() inside
-     * a running builtin or the foreground wait fail with EINTR. The prompt
-     * wait uses pselect(), which is never restarted, so it still wakes up.
-     * No SA_NOCLDSTOP: we want stop/continue reports for bg jobs (E1). */
+    /* SA_RESTART so a finishing job does not make a read() inside a running
+     * builtin fail; the prompt uses pselect(), which wakes up regardless.
+     * SA_NOCLDSTOP is left off so stops and continues are reported too. */
     sa_chld.sa_flags = SA_RESTART;
     if (sigaction(SIGCHLD, &sa_chld, NULL) == -1) { perror("sigaction"); return 1; }
 
     shell_loop();
 
-    jobs_kill_all(); /* E2.10: SIGHUP every remaining job, don't wait */
+    jobs_kill_all();
     return 0;
 }
