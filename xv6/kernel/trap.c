@@ -82,8 +82,16 @@ usertrap(void)
     kexit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2)
+  if (which_dev == 2) {
+#if defined(MLFQ)
+    mlfq_tick(); // yields only when the slice is over or a better queue fills
+#elif defined(FIFO)
+    // FIFO is non-preemptive: a running process keeps the CPU until it
+    // blocks or exits, so a timer tick changes nothing here.
+#else
     yield();
+#endif
+  }
 
   prepare_return();
 
@@ -154,8 +162,15 @@ kerneltrap()
   }
 
   // give up the CPU if this is a timer interrupt.
-  if (which_dev == 2 && myproc() != 0)
+  if (which_dev == 2 && myproc() != 0) {
+#if defined(MLFQ)
+    mlfq_tick();
+#elif defined(FIFO)
+    // non-preemptive, see usertrap()
+#else
     yield();
+#endif
+  }
 
   // the yield() may have caused some traps to occur,
   // so restore trap registers for use by kernelvec.S's sepc instruction.
@@ -167,6 +182,12 @@ void
 clockintr()
 {
   if (cpuid() == 0) {
+    // Charge the tick that just ended to every process, once globally.
+    // This has to happen before wakeup() below, or every process
+    // sleeping on &ticks would be RUNNABLE at sampling time and its
+    // blocked time would be counted as time spent waiting to run.
+    update_time();
+
     acquire(&tickslock);
     ticks++;
     wakeup(&ticks);

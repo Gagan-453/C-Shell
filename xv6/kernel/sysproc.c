@@ -36,6 +36,20 @@ sys_wait(void)
   return kwait(p);
 }
 
+// waitx(status, &rtime, &wtime, &tat, &rsp)
+uint64
+sys_waitx(void)
+{
+  uint64 st, rtime, wtime, tat, rsp;
+
+  argaddr(0, &st);
+  argaddr(1, &rtime);
+  argaddr(2, &wtime);
+  argaddr(3, &tat);
+  argaddr(4, &rsp);
+  return kwaitx(st, rtime, wtime, tat, rsp);
+}
+
 uint64
 sys_sbrk(void)
 {

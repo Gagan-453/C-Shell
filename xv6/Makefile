@@ -80,6 +80,20 @@ CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS += -I.
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
 
+# Scheduler choice: SCHEDULER=MLFQ or SCHEDULER=FIFO defines a macro of that
+# name; with SCHEDULER unset nothing is defined and the kernel keeps the
+# original round-robin path. Object files do not depend on CFLAGS, so run
+# `make clean` when switching.
+ifdef SCHEDULER
+CFLAGS += -D$(SCHEDULER)
+endif
+
+# TRACE=1 makes the MLFQ path print one line per dispatch and per boost,
+# which is the input the plotting script parses.
+ifdef TRACE
+CFLAGS += -DMLFQ_TRACE
+endif
+
 # Disable PIE when possible (for Ubuntu 16.10 toolchain)
 ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]no-pie'),)
 CFLAGS += -fno-pie -no-pie
@@ -132,6 +146,7 @@ mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
 UPROGS=\
 	$U/_cat\
 	$U/_echo\
+	$U/_schedulertest\
 	$U/_forktest\
 	$U/_grep\
 	$U/_init\

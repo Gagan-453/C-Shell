@@ -26,6 +26,24 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
+#ifdef MLFQ
+// Ticks a process may run before it is pushed down one queue.
+static const int slice[NQUEUE] = {1, 4, 8, 16};
+#endif
+
+// The queues are not linked lists: a process's place in its queue is the
+// ticket it took when it entered, so "append to the tail of queue n" is
+// just p->priority = n plus a fresh ticket, and "run the head of the
+// best non-empty queue" is a scan for the smallest (priority, ticket).
+// That keeps queue membership impossible to desynchronise from p->state.
+static uint64 nextseq = 1;
+
+static uint64
+queue_ticket(void)
+{
+  return __sync_fetch_and_add(&nextseq, 1);
+}
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -124,6 +142,18 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+
+  // Every new process enters at the tail of the best queue.
+  p->priority = 0;
+  p->slice_ticks = 0;
+  p->last_boost = ticks;
+  p->enqueue_seq = queue_ticket();
+  p->ctime = ticks;
+  p->rtime = 0;
+  p->wtime = 0;
+  p->stime = 0;
+  p->etime = 0;
+  p->first_run = -1;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -330,6 +360,8 @@ kexit(int status)
   if (p == initproc)
     panic("init exiting");
 
+  p->etime = ticks; // closes the turnaround interval opened by ctime
+
   // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {
     if (p->ofile[fd]) {
@@ -425,6 +457,117 @@ kwait(uint64 addr)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
+#if defined(MLFQ) || defined(FIFO)
+
+#ifdef MLFQ_TRACE
+// One line per scheduling event for the plotting script: 'r' when a
+// process is dispatched, 'b' when a boost moves it back to queue 0.
+static void
+trace(char tag, int pid, int queue)
+{
+  printk("[T] %c %d %d %d\n", tag, ticks, pid, queue);
+}
+#else
+#define trace(tag, pid, queue)
+#endif
+
+#ifdef MLFQ
+// Put every process back in queue 0 once BOOST_TICKS have passed, so
+// that processes which sank to the bottom cannot starve there.
+static void
+boost(void)
+{
+  static uint last_boost_tick = 0;
+
+  uint now = ticks;
+  uint last = last_boost_tick;
+
+  if (now - last < BOOST_TICKS)
+    return;
+  // The CPU that wins the swap performs the boost, the others skip it.
+  if (!__sync_bool_compare_and_swap(&last_boost_tick, last, now))
+    return;
+
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE || p->state == RUNNING || p->state == SLEEPING) {
+      // Processes already in queue 0 keep their place; the rest line up
+      // behind them in arrival order.
+      if (p->priority != 0)
+        p->enqueue_seq = queue_ticket();
+      p->priority = 0;
+      p->slice_ticks = 0;
+      p->last_boost = now;
+      trace('b', p->pid, 0);
+    }
+    release(&p->lock);
+  }
+}
+#endif
+
+// Pick the process to run next and return it with its lock held, or 0 if
+// none is runnable. The scan holds one p->lock at a time -- holding two
+// would let two CPUs deadlock against each other -- so the winner is
+// re-checked under its own lock before being handed back.
+static struct proc *
+pick_proc(void)
+{
+  struct proc *best = 0;
+  int best_key1 = 0;
+  uint64 best_key2 = 0;
+
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE) {
+#ifdef MLFQ
+      int key1 = p->priority;       // best queue wins,
+      uint64 key2 = p->enqueue_seq; // then position within that queue
+#else
+      int key1 = p->ctime;          // oldest process wins,
+      uint64 key2 = p->pid;         // pid breaks same-tick ties
+#endif
+      if (best == 0 || key1 < best_key1 ||
+          (key1 == best_key1 && key2 < best_key2)) {
+        best = p;
+        best_key1 = key1;
+        best_key2 = key2;
+      }
+    }
+    release(&p->lock);
+  }
+
+  if (best == 0)
+    return 0;
+
+  acquire(&best->lock);
+  if (best->state != RUNNABLE) { // another CPU claimed it mid-scan
+    release(&best->lock);
+    return 0;
+  }
+  return best;
+}
+
+#ifdef MLFQ
+// True if a runnable process sits in a strictly better queue than pri,
+// which means the running process has to be preempted at this tick.
+static int
+better_queue_runnable(struct proc *me, int pri)
+{
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    if (p == me)
+      continue;
+    acquire(&p->lock);
+    int better = (p->state == RUNNABLE && p->priority < pri);
+    release(&p->lock);
+    if (better)
+      return 1;
+  }
+  return 0;
+}
+#endif
+
+#endif
+
 void
 scheduler(void)
 {
@@ -441,6 +584,31 @@ scheduler(void)
     intr_on();
     intr_off();
 
+#if defined(MLFQ) || defined(FIFO)
+#ifdef MLFQ
+    boost();
+#endif
+
+    if ((p = pick_proc()) == 0) {
+      // nothing to run; stop running on this core until an interrupt.
+      asm volatile("wfi");
+      continue;
+    }
+
+    if (p->first_run < 0)
+      p->first_run = ticks; // response time ends here
+
+    p->state = RUNNING;
+    c->proc = p;
+    trace('r', p->pid, p->priority);
+    swtch(&c->context, &p->context);
+
+    // Don't re-enable interrupts on release.
+    mycpu()->intena = 0;
+
+    c->proc = 0;
+    release(&p->lock);
+#else
     int found = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
@@ -466,6 +634,7 @@ scheduler(void)
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
+#endif
   }
 }
 
@@ -505,6 +674,64 @@ yield(void)
   p->state = RUNNABLE;
   sched();
   release(&p->lock);
+}
+
+#ifdef MLFQ
+// Called from the timer interrupt instead of yield(), with the
+// interrupted process still RUNNING on this CPU. Charges the tick to the
+// current slice and decides whether the process keeps the CPU.
+void
+mlfq_tick(void)
+{
+  struct proc *p = myproc();
+  int expired, pri;
+
+  if (p == 0)
+    return;
+
+  acquire(&p->lock);
+  if (p->state != RUNNING) { // already on its way out
+    release(&p->lock);
+    return;
+  }
+
+  p->slice_ticks++;
+  pri = p->priority;
+  expired = p->slice_ticks >= slice[pri];
+
+  if (expired) {
+    // Used its whole slice, so it drops one queue (the bottom queue has
+    // nowhere to drop to and just cycles) and queues up at the back.
+    if (p->priority < NQUEUE - 1)
+      p->priority++;
+    p->slice_ticks = 0;
+    p->enqueue_seq = queue_ticket();
+  }
+  release(&p->lock);
+
+  // Preemption by a better queue keeps both the priority and the unused
+  // part of the slice: the process was interrupted, not charged.
+  if (expired || better_queue_runnable(p, pri))
+    yield();
+}
+#endif
+
+// One sweep per global tick, charging every process for the tick
+// according to the state it spent it in. Separate from the slice
+// accounting above because that one runs per CPU, per interrupt.
+void
+update_time(void)
+{
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNING)
+      p->rtime++;
+    else if (p->state == RUNNABLE)
+      p->wtime++;
+    else if (p->state == SLEEPING)
+      p->stime++;
+    release(&p->lock);
+  }
 }
 
 // A fork child's very first scheduling by scheduler()
@@ -589,6 +816,14 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
+#ifdef MLFQ
+        // A process that blocked gave up the CPU voluntarily, so it
+        // returns to the back of the same queue with a full slice
+        // again. Note that this is what makes the policy gameable:
+        // blocking just before the slice runs out resets the charge.
+        p->slice_ticks = 0;
+        p->enqueue_seq = queue_ticket();
+#endif
       }
     }
     release(&p->lock);
@@ -610,6 +845,10 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
+#ifdef MLFQ
+        p->slice_ticks = 0; // re-enters its queue like any other wakeup
+        p->enqueue_seq = queue_ticket();
+#endif
       }
       release(&p->lock);
       return 0;
@@ -696,6 +935,79 @@ procdump(void)
     else
       state = "???";
     printk("%d %s %s", p->pid, state, p->name);
+#ifdef MLFQ
+    // queue, ticks burned in the current slice out of its budget, and
+    // how long ago this process was last boosted
+    printk(" q=%d slice=%d/%d boost=%d", p->priority, p->slice_ticks,
+           slice[p->priority], ticks - p->last_boost);
+#endif
+    printk(" run=%d wait=%d", p->rtime, p->wtime);
     printk("\n");
+  }
+}
+
+// wait() plus the timing this process's parent needs to report
+// turnaround, waiting and response time. Same structure as kwait(): the
+// numbers are read out of the child while it is still a zombie, because
+// freeproc() is what erases them.
+int
+kwaitx(uint64 addr, uint64 rtime_addr, uint64 wtime_addr, uint64 tat_addr,
+       uint64 rsp_addr)
+{
+  struct proc *pp;
+  int havekids, pid;
+  struct proc *p = myproc();
+
+  acquire(&wait_lock);
+
+  for (;;) {
+    havekids = 0;
+    for (pp = proc; pp < &proc[NPROC]; pp++) {
+      if (pp->parent == p) {
+        acquire(&pp->lock);
+
+        havekids = 1;
+        if (pp->state == ZOMBIE) {
+          pid = pp->pid;
+
+          int rtime = pp->rtime;
+          int wtime = pp->wtime;
+          int tat = pp->etime - pp->ctime;
+          int rsp = (pp->first_run < 0) ? 0 : pp->first_run - pp->ctime;
+
+          if ((addr != 0 &&
+               copyout(p->pagetable, p->sz, addr, (char *)&pp->xstate,
+                       sizeof(pp->xstate)) < 0) ||
+              (rtime_addr != 0 && copyout(p->pagetable, p->sz, rtime_addr,
+                                          (char *)&rtime, sizeof(rtime)) < 0) ||
+              (wtime_addr != 0 && copyout(p->pagetable, p->sz, wtime_addr,
+                                          (char *)&wtime, sizeof(wtime)) < 0) ||
+              (tat_addr != 0 && copyout(p->pagetable, p->sz, tat_addr,
+                                        (char *)&tat, sizeof(tat)) < 0) ||
+              (rsp_addr != 0 && copyout(p->pagetable, p->sz, rsp_addr,
+                                        (char *)&rsp, sizeof(rsp)) < 0)) {
+            release(&pp->lock);
+            release(&wait_lock);
+            return -1;
+          }
+          pp->parent = 0;
+          freeproc(pp);
+          release(&pp->lock);
+          release(&wait_lock);
+          return pid;
+        }
+        release(&pp->lock);
+      }
+    }
+
+    if (!havekids || killed(p)) {
+      release(&wait_lock);
+      return -1;
+    }
+
+    sleep_prepare(p);
+    release(&wait_lock);
+    sleep();
+    acquire(&wait_lock);
   }
 }

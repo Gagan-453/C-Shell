@@ -92,6 +92,18 @@ struct proc {
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
 
+  // scheduler bookkeeping, p->lock must be held when using these:
+  int priority;       // MLFQ queue this process sits in, 0 is the best
+  int slice_ticks;    // timer ticks charged to the current time slice
+  int last_boost;     // value of ticks when this process was last boosted
+  uint64 enqueue_seq; // position inside its queue, smaller runs first
+  int ctime;          // tick at creation
+  int rtime;          // ticks spent RUNNING
+  int wtime;          // ticks spent RUNNABLE but not running
+  int stime;          // ticks spent SLEEPING
+  int etime;          // tick at exit
+  int first_run;      // tick first dispatched, -1 before that
+
   // these are private to the process, so p->lock need not be held.
   uint64 kstack;               // Virtual address of kernel stack
   uint64 sz;                   // Size of process memory (bytes)
