@@ -1,0 +1,10 @@
+c-shell/obj/
+c-shell/shell.out
+xv6/kernel/*.o
+xv6/kernel/*.d
+xv6/user/*.o
+xv6/user/*.d
+xv6/kernel/kernel
+xv6/fs.img
+xv6/mkfs/mkfs
+.DS_Store
