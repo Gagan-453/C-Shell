@@ -100,7 +100,6 @@ static SyscallStat *stat_for(long nr) {
     return s;
 }
 
-/* Most-called first, with first-seen order breaking ties. */
 static int compare_stats(const void *a, const void *b) {
     const SyscallStat *x = a, *y = b;
     if (x->calls != y->calls) return (y->calls > x->calls) - (y->calls < x->calls);
@@ -134,14 +133,12 @@ static int read_syscall_nr(pid_t pid, long *out) {
 #endif
 }
 
-/* Steps an already-stopped tracee from one syscall stop to the next until
- * it exits or Ctrl-C detaches. Returns 1, and fills *final_status, only
- * when the tracee terminated, since that status is consumed here. */
+
 static int trace_loop(pid_t pid, int *final_status) {
-    int in_syscall = 0;       /* stops alternate: entry, exit, entry, ... */
+    int in_syscall = 0; // stops alternate: entry, exit, entry, ..
     long pending_nr = -1;
     double entry_time = 0.0;
-    int deliver = 0;          /* signal to pass on to the tracee, if any */
+    int deliver = 0; //signal to pass on to the tracee, if any 
 
     while (1) {
         if (ptrace(PTRACE_SYSCALL, pid, 0, (void *)(long)deliver) < 0) break;
@@ -208,13 +205,12 @@ static void snoop_command(TokenList *tlist, int first_word_index) {
 
     if (argc == 0) { fprintf(stderr, "snoop: invalid syntax\n"); return; }
 
-    /* Resolved before forking so a bad name is reported by the shell. */
     char *path = resolve_command_path(argv[0]);
     if (path == NULL) {
         fprintf(stderr, "snoop: command not found\n");
         return;
     }
-    if (argv[0][0] == '%') argv[0]++;   /* a lookup hint, not part of argv */
+    if (argv[0][0] == '%') argv[0]++;
 
     fflush(stdout);
     fflush(stderr);
@@ -287,7 +283,6 @@ static void snoop_attach(const char *pid_arg) {
     print_summary();
 }
 
-/* snoop command [args...] | snoop -p pid */
 void execute_snoop(TokenList *tlist) {
     int word_count = 0;
     for (int i = 0; i < tlist->count; i++)

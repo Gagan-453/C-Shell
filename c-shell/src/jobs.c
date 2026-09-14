@@ -19,8 +19,8 @@ enum { PROC_DONE = -1, PROC_STOPPED = 0, PROC_RUNNING = 1 };
 typedef struct {
     pid_t pid;
     char  cmd_name[256];
-    int   state;            /* PROC_RUNNING / PROC_STOPPED / PROC_DONE */
-    int   status;           /* raw waitpid() status once PROC_DONE      */
+    int   state; // PROC_RUNNING / PROC_STOPPED / PROC_DONE 
+    int   status; /* raw waitpid() status once PROC_DONE      */
 } Proc;
 
 typedef struct {
@@ -43,7 +43,6 @@ static volatile sig_atomic_t note_count = 0;
 static pid_t orphans[MAX_ORPHANS];
 static int   n_orphans = 0;
 
-/* ---------- SIGCHLD masking around every table mutation from main ---------- */
 
 static void block_sigchld(sigset_t *old) {
     sigset_t s;
@@ -56,7 +55,6 @@ static void restore_mask(const sigset_t *old) {
     sigprocmask(SIG_SETMASK, old, NULL);
 }
 
-/* ---------- string building that is safe inside a signal handler ---------- */
 
 static size_t put_str(char *buf, size_t pos, const char *s) {
     while (*s && pos + 1 < NOTE_LEN) buf[pos++] = *s++;
@@ -113,7 +111,6 @@ void jobs_init(void) {
     n_orphans = 0;
 }
 
-/* ---------- creation ---------- */
 
 /* Creates a job for a new background pipeline and announces it. */
 int jobs_start_bg(pid_t first_pid, const char *cmd_name, const char *cmdline) {
@@ -186,7 +183,6 @@ void jobs_add_orphans(const pid_t *pids, int n) {
     restore_mask(&old);
 }
 
-/* ---------- state changes (handler context or SIGCHLD blocked) ---------- */
 
 /* Folds one waitpid() status into a process, and reports the job once
  * every process in it has finished. */
@@ -264,7 +260,6 @@ int jobs_notifications_pending(void) {
     return note_count > 0;
 }
 
-/* ---------- queries / commands ---------- */
 
 /* Lists every live job, its group and its processes. */
 void jobs_print_activities(void) {
@@ -366,7 +361,7 @@ int jobs_resume_bg(int job_number) {
 }
 
 /* Copies a job out of the table and drops it, handing its processes to
- * the caller's foreground wait so the two never reap the same child. */
+ the caller's foreground wait so the two never reap the same child. */
 int jobs_take_for_fg(int job_number, JobSnapshot *out) {
     sigset_t old;
     block_sigchld(&old);

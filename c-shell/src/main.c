@@ -18,9 +18,6 @@
 
 char shell_home[PATH_MAX];
 
-/* The shell leads its own process group, but may only touch the terminal
- * when stdin is a tty; with input piped from a file there is no job
- * control and every tcsetpgrp() is skipped. */
 pid_t shell_pgid;
 int shell_is_interactive;
 
@@ -151,10 +148,6 @@ int main(void) {
         perror("getcwd failed");
         return 1;
     }
-
-    /* Unbuffered stdin: a forked child would inherit a copy of the buffer
-     * and swallow input meant for the shell, and pselect() can only see
-     * bytes the kernel still holds, not ones sitting in a stdio buffer. */
     setvbuf(stdin, NULL, _IONBF, 0);
 
     shell_pgid = getpid();

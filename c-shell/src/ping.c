@@ -79,8 +79,6 @@ void execute_ping(TokenList *tlist) {
         return;
     }
 
-    /* Echoes what was typed, so the number shown is the one before it was
-     * wrapped and the target keeps its "%" if it had one. */
     printf("Sent signal %ld to %s\n", signal_number, target);
     fflush(stdout);
 }
