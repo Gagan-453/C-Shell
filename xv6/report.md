@@ -105,16 +105,22 @@ Measured run, dispatches per queue alongside each child's timing:
 
 Boosts fired at ticks 48, 96, 144, 192 and 241.
 
-> **Write 3–5 sentences here in your own words.** Things the numbers above
-> actually show, to draw on:
-> - the three CPU-bound children never block, so they are charged a full
->   slice at every level and walk down to queues 2 and 3
-> - the I/O-bound child blocks before using a slice, so all 21 of its
->   dispatches are from queue 0, and it finishes in 23 ticks despite
->   being created after two of the others
-> - every boost puts all five back in queue 0 and the descent restarts,
->   which is what keeps the processes at the bottom from starving
-> - the gaming child is discussed in section 4
+The plot separates the two workload types almost immediately. The three
+CPU-bound children never block, so they are charged a full slice at every
+level and descend within the first dozen ticks — pid 4 takes 11 of its 18
+dispatches from queue 2, and pids 5 and 6 reach queue 3 — which is the
+policy correctly inferring that a process that has already used a full
+slice will probably use another. The I/O-bound child never gets charged a
+slice at all, because it blocks before its single tick in queue 0 runs
+out; all 21 of its dispatches come from queue 0 and it finishes in 23
+ticks despite being forked after two children that take 72 and 89. The
+vertical steps at ticks 48, 96, 144, 192 and 241 are the boosts, and they
+are what makes the descent survivable: each one lifts every process back
+to queue 0 and restarts the classification, so a CPU-bound child sitting
+in queue 3 is guaranteed a dispatch within 48 ticks no matter how much
+higher-priority work arrives. The gaming child (pid 8) is the visible
+anomaly — it stays in queues 0 and 1 for the whole run while consuming
+more CPU than any honest child — and is analysed in section 4.
 
 ---
 
@@ -126,33 +132,46 @@ ticks:
 
 | Scheduler | Turnaround | Waiting | Response |
 |-----------|-----------:|--------:|---------:|
-| FIFO      | *(run it)* | *(run it)* | *(run it)* |
-| Round robin | *(run it)* | *(run it)* | *(run it)* |
-| MLFQ      | 41.0 | 21.0 | 1.8 |
+| FIFO      | 69.4 | 45.8 | 45.8 |
+| Round robin | 56.6 | 37.6 | 0.0 |
+| MLFQ      | 52.8 | 28.6 | 1.8 |
 
-To fill the first two rows:
+Reproduced with:
 
 ```
-make clean && make qemu CPUS=1                  # then: schedulertest
 make clean && make qemu SCHEDULER=FIFO CPUS=1   # then: schedulertest
+make clean && make qemu CPUS=1                  # then: schedulertest
+make clean && make qemu SCHEDULER=MLFQ CPUS=1   # then: schedulertest
 ```
 
-> **Write 5–8 sentences here in your own words**, once the table is
-> complete. Points worth making, if your numbers support them:
-> - under a non-preemptive policy a process's first dispatch is the end of
->   its wait, so FIFO's average response time should come out equal to its
->   average waiting time — the convoy effect in one number
-> - round robin fixes response time because everything is dispatched
->   within a tick or so, but it treats every process alike and gives the
->   I/O-bound children no advantage
-> - MLFQ should win on turnaround because short, blocking processes leave
->   the system instead of queueing behind long ones
-> - the costs: a process-table scan per dispatch and a sweep per tick, and
->   behaviour that depends on tuning — slice lengths decide how much CPU a
->   process gets before demotion, and the boost interval bounds how long a
->   demoted process can starve
-> - a boost interval that is too short collapses MLFQ towards round robin,
->   since nothing stays demoted long enough to matter
+FIFO's two middle columns are identical — waiting 45.8, response 45.8 —
+and that is not a coincidence but the convoy effect stated numerically:
+because nothing preempts a running process, a process's first dispatch is
+also the end of its waiting, so the two quantities are the same event
+measured twice. The per-process rows make the cost concrete: pid 4 starts
+instantly and finishes in 24 ticks, while the two I/O-bound children that
+need almost no CPU sit behind three CPU-bound children and do not run
+until tick 77. Round robin fixes exactly that, driving average response
+to 0.0 because every child is dispatched within its first tick, but it
+buys this by treating all five processes as interchangeable — the
+I/O-bound children still wait 23 ticks apiece for work they could have
+finished immediately, which is why round robin's turnaround is only 13
+ticks better than FIFO's. MLFQ wins both remaining columns (52.8 and
+28.6) because it separates the two classes instead of averaging over
+them: blocking processes stay in queue 0 and leave the system early,
+which shortens the queue everything else is waiting behind. The price
+shows up in the response column, where MLFQ's 1.8 is marginally worse
+than round robin's 0.0 — a newly forked process must lose the
+`(priority, enqueue_seq)` comparison to anything already at queue 0
+before it runs, whereas round robin's table scan reaches it within a
+tick. The implementation costs are a process-table scan per dispatch and
+a boost sweep per tick, both O(NPROC), which is acceptable at xv6's
+64-process table and would not be on a real system. The deeper cost is
+that the behaviour is tuning-dependent rather than intrinsic: the slice
+lengths decide how much CPU a process may use before it is judged
+CPU-bound, and the boost interval sets the worst-case starvation bound —
+push the interval low enough and every process is at queue 0 most of the
+time, which is round robin with extra bookkeeping.
 
 ---
 
