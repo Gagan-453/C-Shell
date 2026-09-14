@@ -28,4 +28,4 @@ Shell with additional commands than regular shell using C
 4.  To exit the shell gracefully, press `Ctrl+D` (EOF).
 
 ## AI Usage screenshots pdf
-[Drive Link](https://drive.google.com/file/d/11j5E7UALGMT3f3TCI5rHX-zvFcYFkAwf/view?usp=share_link)
+[Drive Link](https://drive.google.com/file/d/1Ibw1Uyv2aC3x6wJ3Bs-ziqXa8rY15ArS/view?usp=sharing)
